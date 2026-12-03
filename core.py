@@ -31,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,7 +40,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.23"
+APP_VERSION = "1.6.24"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -2600,7 +2601,13 @@ class Engine:
                                   f, ensure_ascii=False)
                 except Exception as e:
                     it.state, it.status = "failed", "error"
-                    it.detail = f"备份失败，已中止更新：{short(str(e), 90)}"
+                    # 只显示相对的备份路径，完整堆栈已由 backup_dir 写进 logs/error.log
+                    msg = str(e)
+                    base = os.path.dirname(it.path.rstrip(os.sep))
+                    if base:
+                        msg = msg.replace(base + os.sep, "")
+                    it.detail = (f"备份失败，已中止更新：{short(msg, 110)}"
+                                 "（完整信息见 logs\\error.log）")
                     return it
 
             try:
@@ -2676,8 +2683,15 @@ class Engine:
             cands.append(it.archived)
         safe = re.sub(r"[^A-Za-z0-9_.-]", "_", it.name)
         cache = os.path.join(os.path.dirname(it.path.rstrip(os.sep)), "Cache", "_backup")
+
+        def _mt(p: str) -> float:
+            try:
+                return os.path.getmtime(p)
+            except OSError:
+                return 0.0          # 备份刚好被清理软件删了：排最后，不炸
+
         cands += sorted(glob.glob(os.path.join(cache, safe + "_*")),
-                        key=os.path.getmtime, reverse=True)
+                        key=_mt, reverse=True)
         # 按 manifest 核对备份归属：跳过不属于本程序（同名/同前缀碰撞）的备份
         bk = ""
         for c in cands:
@@ -3362,6 +3376,50 @@ def incremental_over(src_root: str, dst: str, preserve) -> int:
     return written
 
 
+def log_error(kind: str, exc: BaseException, extra: str = "") -> str:
+    """把异常完整写进 config/logs/error.log，界面只显示一行摘要。
+
+    备份失败这类错误以前被 short() 截到 90 字，路径都被切掉，根本看不出是哪个
+    文件/哪一步失败。完整堆栈落盘，用户把日志发来就能定位。
+    """
+    try:
+        d = os.path.join(config_dir(), "logs")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "error.log")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] {kind} {extra}\n")
+            f.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+        try:
+            if os.path.getsize(p) > 1024 * 1024:
+                with open(p, "rb") as f:
+                    tail = f.read()[-400 * 1024:]
+                with open(p, "wb") as f:
+                    f.write(tail)
+        except OSError:
+            pass
+        return p
+    except Exception:
+        return ""
+
+
+def _unique_backup_path(cache: str, safe: str) -> str:
+    for _ in range(20):
+        cand = os.path.join(
+            cache, f"{safe}_{time.strftime('%Y%m%d_%H%M%S')}_{os.urandom(4).hex()}")
+        if not os.path.exists(cand):
+            return cand
+    raise RuntimeError("无法创建唯一备份目录")
+
+
+def _backup_manifest(path: str) -> dict:
+    try:
+        with open(os.path.join(path, "_updater_manifest.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
 def backup_dir(target: str, app_name: str, keep: int) -> str:
     """备份程序目录，返回备份路径。
 
@@ -3370,29 +3428,65 @@ def backup_dir(target: str, app_name: str, keep: int) -> str:
     备份内写入 _updater_manifest.json 记录目标绝对路径，撤销前必须核对。
     同秒并发时 dirs_exist_ok=True 会把两份备份合并，这里改成独占目录：已存在就重试新名字。
     """
+    target = os.path.normpath(str(target or ""))
     cache = os.path.join(os.path.dirname(target.rstrip(os.sep)), "Cache", "_backup")
     try:
         os.makedirs(cache, exist_ok=True)
     except Exception:
         cache = os.path.join(config_dir(), "backups")
         os.makedirs(cache, exist_ok=True)
-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", app_name)
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(app_name or ""))
     target_norm = os.path.normcase(os.path.realpath(target))
+    # 复制整棵树偶尔会撞上「文件正被程序/杀毒软件改写」这类瞬时错误：
+    # 失败一次就换个目录重来一遍，别让用户直接吃一个中止。
+    last: Exception | None = None
     out = ""
-    for _ in range(20):
-        cand = os.path.join(cache, f"{safe}_{time.strftime('%Y%m%d_%H%M%S')}_{os.urandom(4).hex()}")
-        if not os.path.exists(cand):
-            out = cand
+    for attempt in range(2):
+        out = _unique_backup_path(cache, safe)
+        try:
+            shutil.copytree(target, out, dirs_exist_ok=False)
+            # copytree 结尾会对每个目录 copystat(源目录)，于是新备份顶层的 mtime
+            # 变成**程序目录的旧时间**（可能比历史备份还旧）。后面「只保留最新 N 份」
+            # 按 mtime 排序时会把刚建的这份当成最旧的直接删掉 —— 备份刚建好就没了，
+            # 接着写清单就是 No such file or directory。这里显式改回当前时间。
+            try:
+                os.utime(out, None)
+            except OSError:
+                pass
+            if not os.path.isdir(out):
+                raise RuntimeError(
+                    "备份目录在复制完成后消失了（可能有杀毒 / 清理软件在删文件）")
+            with open(os.path.join(out, "_updater_manifest.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump({"target": target_norm, "app_name": app_name,
+                           "time": time.strftime("%Y-%m-%d %H:%M:%S")},
+                          f, ensure_ascii=False)
+            last = None
             break
-    if not out:
-        raise RuntimeError("无法创建唯一备份目录")
-    shutil.copytree(target, out, dirs_exist_ok=False)
-    with open(os.path.join(out, "_updater_manifest.json"), "w", encoding="utf-8") as f:
-        json.dump({"target": target_norm, "app_name": app_name,
-                   "time": time.strftime("%Y-%m-%d %H:%M:%S")}, f, ensure_ascii=False)
-    # 清理超量旧备份：只按「同一程序前缀」收集，避免误删其它程序的备份
-    olds = sorted(glob.glob(os.path.join(cache, safe + "_*")), key=os.path.getmtime, reverse=True)
-    for old in olds[max(1, keep):]:
+        except Exception as e:
+            last = e
+            shutil.rmtree(out, ignore_errors=True)
+            if attempt == 0:
+                time.sleep(1.0)
+    if last is not None:
+        log_error("备份失败", last, f"target={target} app={app_name} keep={keep}")
+        raise last
+    # 清理超量旧备份：只按「同一程序前缀」收集，避免误删其它程序的备份。
+    # 用 manifest 里的 app_name 再核一次：Maa 和 Maa_bbb 前缀互相包含，光看名字会误删。
+    keep = max(1, int(keep or 1))
+    cands: list[tuple[float, str]] = []
+    for p in glob.glob(os.path.join(cache, safe + "_*")):
+        if os.path.normcase(os.path.normpath(p)) == os.path.normcase(out):
+            continue                      # 绝不碰刚建好的这份
+        mf = _backup_manifest(p)
+        if mf.get("app_name") and str(mf["app_name"]) != str(app_name):
+            continue                      # 另一个程序的备份（前缀撞车）
+        try:
+            cands.append((os.path.getmtime(p), p))
+        except OSError:
+            continue                      # 并发/清理软件已经删了，跳过就好
+    cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    for _, old in cands[max(0, keep - 1):]:
         shutil.rmtree(old, ignore_errors=True)
     return out
 

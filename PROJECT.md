@@ -279,3 +279,11 @@ python app.py --tray          # 后台静默启动（开机自启用这个）
 - `StrategyPage._rebuild_programs()` 只统计 `kind == "release"` 的程序（只有它们需要「替换文件」），但文案写的是「共 N 个程序」，与「程序」页的全部扫描结果（含 Git 仓库、待检查项）差一大截，用户很容易以为策略没生效。
 - 现在文案显式区分三类：Release（按默认策略替换）、Git（clone/pull，不受策略影响）、待检查（扫描后自动归类），数字与「程序」页可对上。`n_over` 的统计口径不变（`install_mode_map` 里有合法值的个数）。
 - 加了一个例外：没有任何 Release 程序时仍然提示「先在设置里添加目录并检查一次」，不显示 0 个。
+
+## 17. v1.6.24 补记：备份目录的 mtime 陷阱
+
+- `shutil.copytree` 结束会对每个目录 `copystat(src, dst)`，所以**新备份顶层目录的 mtime = 源程序目录的 mtime**。只要程序目录一段时间没动，它就会比历史备份还旧，「保留最新 N 份」按 mtime 排序时会把刚建的这份删掉；随后写 `_updater_manifest.json` 直接 `FileNotFoundError`（报错路径就是这个已消失的备份目录）。
+- 现在 `backup_dir()`：复制后 `os.utime(out, None)` 归位；清理候选里显式排除 `out`；`getmtime` 用 try/except 跳过已消失项；保留份数按「新备份 + keep-1 份旧的」计算。**不要再把「按 mtime 排序清理」当成安全操作**，任何新增的清理逻辑都要先保护本次产物。
+- 备份失败重试一次（换新目录）；两次都失败才抛出，`core.log_error()` 把完整堆栈写 `config/logs/error.log`（超过 1MB 只留最后 400KB）。界面 `it.detail` 去掉盘符前缀后截 110 字，并注明日志位置——以前 `short(...,90)` 会把路径切成 `..._backup\XXX_202…`，什么也看不出来。
+- 清理前缀会撞车：`safe + "_*"` 对 `Maa` 会匹配 `Maa_bbb_*`（Windows 下大小写也不敏感）。清理前读 `_updater_manifest.json` 的 `app_name`，不同就跳过；`undo` 的候选列表也做了同样的容错排序。
+- 回归：`_test/verify_au_v1624.py`（15 项）。
