@@ -301,6 +301,52 @@ class WrapLabel(QLabel):
         self.updateGeometry()
 
 
+class ElideLabel(QLabel):
+    """单行省略标签：宽度不够时把尾巴换成「…」，而不是把整行撑宽。
+
+    QLabel 的 minimumSizeHint 等于整段文字宽度，长路径 / 长报错会把列表行
+    顶出可视区（右侧按钮被裁掉）。这里最小宽度归零、sizeHint 按全文算，
+    实际显示按当前宽度省略，完整内容放 tooltip。
+    """
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self._full = text or ""
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        self.setText(text)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, super().minimumSizeHint().height())
+
+    def sizeHint(self) -> QSize:
+        fm = QFontMetrics(self.font())
+        return QSize(fm.horizontalAdvance(self._full) + 4,
+                     super().sizeHint().height())
+
+    def setText(self, text: str) -> None:
+        self._full = text or ""
+        self._apply()
+        self.updateGeometry()
+
+    def full_text(self) -> str:
+        return self._full
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._apply()
+
+    def _apply(self) -> None:
+        w = self.width()
+        if w <= 8:
+            super().setText(self._full)
+            return
+        fm = QFontMetrics(self.font())
+        if fm.horizontalAdvance(self._full) <= w - 2:
+            super().setText(self._full)
+            return
+        super().setText(fm.elidedText(self._full, Qt.ElideRight, max(8, w - 4)))
+
+
 class Card(QFrame):
     """圆角面板。hover=True 时鼠标悬停会轻微提亮。"""
 
@@ -734,20 +780,27 @@ class SearchBox(QLineEdit):
 
 
 class StatTile(QWidget):
-    """数字 + 说明的小块。"""
+    """数字 + 说明的小块。
 
-    def __init__(self, value: str, label: str, color_key: str = "text", parent=None):
+    value_size：数值字号。纯数字统计用 22；「2026-11-10 00:15:47」这类
+    长字符串用 18，否则一个时间串会比「2」重得多，抢掉列表的注意力。
+    tint_bg：是否铺一层状态色淡底（与日常检查器一致），时间磁贴保持素面。
+    """
+
+    def __init__(self, value: str, label: str, color_key: str = "text",
+                 parent=None, value_size: int = 22, tint_bg: bool = False):
         super().__init__(parent)
         self.value_text = value
         self.label = label
         self.color_key = color_key
-        self.setMinimumHeight(62)
+        self.tint_bg = bool(tint_bg)
+        self.setMinimumHeight(66)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 10, 14, 10)
-        lay.setSpacing(2)
+        lay.setContentsMargins(15, 11, 15, 11)
+        lay.setSpacing(3)
         self.v = QLabel(value)
         f = QFont("Microsoft YaHei UI")
-        f.setPixelSize(22)
+        f.setPixelSize(int(value_size))
         f.setWeight(QFont.DemiBold)
         self.v.setFont(f)
         self.l = QLabel(label)
@@ -779,8 +832,14 @@ class StatTile(QWidget):
         path = QPainterPath()
         path.addRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5),
                             p.radius_card - 4, p.radius_card - 4)
-        painter.fillPath(path, card_color(p))
-        painter.setPen(QPen(qc(p.border, p.border_alpha), 1))
+        if self.tint_bg:
+            # 状态色淡底 + 同色描边：三块统计一眼能分出「可更新 / 已最新 / 待处理」
+            col = getattr(p, self.color_key, p.text)
+            painter.fillPath(path, qc(col, 0.10 if not p.dark else 0.16))
+            painter.setPen(QPen(qc(col, 0.22), 1))
+        else:
+            painter.fillPath(path, card_color(p))
+            painter.setPen(QPen(qc(p.border, p.border_alpha), 1))
         painter.drawPath(path)
         painter.end()
 
@@ -899,7 +958,8 @@ class ProgramRow(QFrame):
         title_row.addStretch(1)
         mid.addLayout(title_row)
 
-        self.detail_lbl = QLabel()
+        # 详情里常有长路径 / 长报错：用省略标签，避免把整行顶宽、右侧按钮被裁
+        self.detail_lbl = ElideLabel()
         fd = QFont("Microsoft YaHei UI")
         fd.setPixelSize(11)
         self.detail_lbl.setFont(fd)
@@ -1884,12 +1944,12 @@ class SettingRow(Card):
         super().__init__(parent, padding=0)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
         body = QVBoxLayout()
-        body.setContentsMargins(16, 13, 16, 13)
+        body.setContentsMargins(17, 14, 17, 14)
         body.setSpacing(10)
         self.lay.addLayout(body)
 
         line = QHBoxLayout()
-        line.setSpacing(13)
+        line.setSpacing(14)
         self.icon = None
         if icon:
             self.icon = Glyph(icon, 18, THEME.p.text_dim)
@@ -1921,7 +1981,7 @@ class SettingRow(Card):
 
         if content is not None:
             body.addWidget(content)
-        self.setMinimumHeight(58)
+        self.setMinimumHeight(64)
 
     def set_desc(self, text: str) -> None:
         self.desc_lbl.setText(text)
@@ -1945,7 +2005,7 @@ class SettingGroup(QLabel):
         f.setPixelSize(12)
         f.setWeight(QFont.DemiBold)
         self.setFont(f)
-        self.setContentsMargins(4, 8, 0, 0)
+        self.setContentsMargins(4, 12, 0, 2)
         tint(self, THEME.p.text_dim)
 
     def refresh_theme(self) -> None:

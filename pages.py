@@ -425,9 +425,9 @@ class HomePage(QWidget):
         lay.setSpacing(12)
 
         # ---------- 顶部总览 ----------
-        self.hero = Card(padding=18)
+        self.hero = Card(padding=20)
         h = QVBoxLayout()
-        h.setSpacing(10)
+        h.setSpacing(12)
 
         top = QHBoxLayout()
         top.setSpacing(10)
@@ -440,13 +440,17 @@ class HomePage(QWidget):
         top.addLayout(left, 1)
 
         self.scan_btn = QPushButton("重新检查")
-        self.scan_btn.setObjectName("ghost")
+        self.scan_btn.setObjectName("tonal")
         self.scan_btn.setCursor(Qt.PointingHandCursor)
+        self.scan_btn.setFixedHeight(34)
+        self.scan_btn.setMinimumWidth(96)
         self.scan_btn.clicked.connect(self._on_scan_clicked)
 
         self.update_btn = QPushButton("全部更新")
         self.update_btn.setObjectName("primary")
         self.update_btn.setCursor(Qt.PointingHandCursor)
+        self.update_btn.setFixedHeight(34)
+        self.update_btn.setMinimumWidth(104)
         self.update_btn.clicked.connect(self.update_all.emit)
         self.update_btn.setEnabled(False)
 
@@ -463,11 +467,13 @@ class HomePage(QWidget):
         h.addWidget(self.scan_hint)
 
         stats = QHBoxLayout()
-        stats.setSpacing(10)
-        self.tile_update = StatTile("—", "可更新", "accent")
-        self.tile_latest = StatTile("—", "已是最新", "success")
-        self.tile_problem = StatTile("—", "需要处理", "warning")
-        self.tile_time = StatTile("—", "上次检查", "text_dim")
+        stats.setSpacing(12)
+        self.tile_update = StatTile("—", "可更新", "accent", tint_bg=True)
+        self.tile_latest = StatTile("—", "已是最新", "success", tint_bg=True)
+        self.tile_problem = StatTile("—", "需要处理", "warning", tint_bg=True)
+        # 时间是 19 个字符，和单个数字同样字号会喧宾夺主
+        self.tile_time = StatTile("—", "上次检查", "text_dim",
+                                  value_size=18)
         for t in (self.tile_update, self.tile_latest, self.tile_problem, self.tile_time):
             t.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             stats.addWidget(t)
@@ -538,7 +544,11 @@ class HomePage(QWidget):
         upd = sum(1 for i in items
                   if i.status == "update" or (i.status == "unknown" and i.scanned))
         latest = sum(1 for i in items if i.status == "latest")
-        prob = sum(1 for i in items if i.status in ("error", "skip", "unbound"))
+        # choose = 同一个 Release 里有多个安装包、等用户右键挑一个。
+        # 它既不是「可更新」也不是「已最新」，必须算进「需要处理」，
+        # 否则首页会显示「全部已是最新」，而列表里明明有一行「待选择」。
+        prob = sum(1 for i in items
+                   if i.status in ("error", "skip", "unbound", "choose"))
         self.tile_update.set_values(str(upd))
         self.tile_latest.set_values(str(latest))
         self.tile_problem.set_values(str(prob))
@@ -546,9 +556,15 @@ class HomePage(QWidget):
         self.update_btn.setText(f"全部更新（{upd}）" if upd else "全部更新")
         self.update_btn.setEnabled(upd > 0 and not self._running)
         if not self._running and items:
-            if upd:
+            if upd and prob:
+                self.title.setText(f"{upd} 个程序有新版本，{prob} 个需要处理")
+                self.subtitle.setText("「待选择」的行请右键指定下载文件；失败的可重新检查")
+            elif upd:
                 self.title.setText(f"{upd} 个程序有新版本")
                 self.subtitle.setText("展开「日志」可查看每个程序的更新内容")
+            elif prob:
+                self.title.setText(f"{prob} 个程序需要处理")
+                self.subtitle.setText("「待选择」的行请右键指定下载文件；失败的可重新检查")
             else:
                 self.title.setText("全部已是最新")
                 self.subtitle.setText(f"共检查 {len(items)} 个程序")

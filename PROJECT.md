@@ -287,3 +287,21 @@ python app.py --tray          # 后台静默启动（开机自启用这个）
 - 备份失败重试一次（换新目录）；两次都失败才抛出，`core.log_error()` 把完整堆栈写 `config/logs/error.log`（超过 1MB 只留最后 400KB）。界面 `it.detail` 去掉盘符前缀后截 110 字，并注明日志位置——以前 `short(...,90)` 会把路径切成 `..._backup\XXX_202…`，什么也看不出来。
 - 清理前缀会撞车：`safe + "_*"` 对 `Maa` 会匹配 `Maa_bbb_*`（Windows 下大小写也不敏感）。清理前读 `_updater_manifest.json` 的 `app_name`，不同就跳过；`undo` 的候选列表也做了同样的容错排序。
 - 回归：`_test/verify_au_v1624.py`（15 项）。
+
+## v1.6.25 补记：待选择统计口径 + 首页视觉层次
+
+- **`refresh_stats()` 的三种状态口径**：`upd` = update +（unknown 且已扫描）；
+  `prob` 必须包含 `"choose"`。`choose` 表示同一 Release 有多个安装包、等用户右键选，
+  它既不是可更新也不是已最新；漏掉就会出现「标题：全部已是最新 / 列表：待选择」。
+  筛选栏的 `problem` chip 仍只数 error/skip/unbound（标签是「失败」，语义不同，别顺手合并）。
+- **标题分支**：upd+prob → 「N 个有新版本，M 个需要处理」；只有 upd → 原文案；
+  只有 prob → 「M 个程序需要处理」；两者都 0 → 「全部已是最新」。
+- **`widgets.StatTile`** 新增 `value_size` / `tint_bg`：时间磁贴 18px 且不铺色底，
+  三个状态磁贴铺 `color_key` 的 10%（深色 16%）淡底 + 22% 描边，与日常检查器一致。
+- **`widgets.ElideLabel`**（从日常检查器移植，修正版）：`sizeHint` 按全文、
+  `minimumSizeHint` 宽度 0、`setText` 后 `updateGeometry`；ProgramRow 的副标题改用它。
+  注意别让 sizeHint 跟着已省略文本走，否则宽度为 0 时整段文字会消失。
+- 主题：浅色 `surface()` 返回 card；亚克力 card `#FCFDFF`、莫奈 `#FEFBFF`、
+  Miuix `#FCFCFD`；新增 `#tonal`（重新检查）与输入框 hover 描边。
+- 设置行：内边距 17/14、行距 14、最小高 64、分组标题 `(4,12,0,2)`。
+- 回归：`_test/verify_au_v1625.py`（19 项）；`_audit_buttons` 全过；历史 1.6.4–1.6.24 全绿。
