@@ -541,33 +541,34 @@ class HomePage(QWidget):
 
     def refresh_stats(self) -> None:
         items = self.list.items
-        upd = sum(1 for i in items
-                  if i.status == "update" or (i.status == "unknown" and i.scanned))
+        # 口径与托盘 / 完成提示共用 core.item_counts，避免三处各自统计
+        upd, prob = core.item_counts(items)
         latest = sum(1 for i in items if i.status == "latest")
-        # choose = 同一个 Release 里有多个安装包、等用户右键挑一个。
-        # 它既不是「可更新」也不是「已最新」，必须算进「需要处理」，
-        # 否则首页会显示「全部已是最新」，而列表里明明有一行「待选择」。
-        prob = sum(1 for i in items
-                   if i.status in ("error", "skip", "unbound", "choose"))
         self.tile_update.set_values(str(upd))
         self.tile_latest.set_values(str(latest))
         self.tile_problem.set_values(str(prob))
         self.tile_time.set_values(self.last_scan_time or "—")
         self.update_btn.setText(f"全部更新（{upd}）" if upd else "全部更新")
         self.update_btn.setEnabled(upd > 0 and not self._running)
-        if not self._running and items:
-            if upd and prob:
-                self.title.setText(f"{upd} 个程序有新版本，{prob} 个需要处理")
-                self.subtitle.setText("「待选择」的行请右键指定下载文件；失败的可重新检查")
-            elif upd:
-                self.title.setText(f"{upd} 个程序有新版本")
-                self.subtitle.setText("展开「日志」可查看每个程序的更新内容")
-            elif prob:
-                self.title.setText(f"{prob} 个程序需要处理")
-                self.subtitle.setText("「待选择」的行请右键指定下载文件；失败的可重新检查")
-            else:
-                self.title.setText("全部已是最新")
-                self.subtitle.setText(f"共检查 {len(items)} 个程序")
+        if self._running:
+            return
+        if not items:
+            # 删光扫描目录后不能继续显示上一轮的标题（「3 个程序有新版本」）
+            self.title.setText("还没有可检查的程序")
+            self.subtitle.setText("到「设置 → 扫描目录」添加程序存放的文件夹")
+            return
+        if upd and prob:
+            self.title.setText(f"{upd} 个程序有新版本，{prob} 个需要处理")
+            self.subtitle.setText("「待选择」的行请右键指定下载文件；失败的可重新检查")
+        elif upd:
+            self.title.setText(f"{upd} 个程序有新版本")
+            self.subtitle.setText("展开「日志」可查看每个程序的更新内容")
+        elif prob:
+            self.title.setText(f"{prob} 个程序需要处理")
+            self.subtitle.setText("「待选择」的行请右键指定下载文件；失败的可重新检查")
+        else:
+            self.title.setText("全部已是最新")
+            self.subtitle.setText(f"共检查 {len(items)} 个程序")
 
     last_scan_time = ""
 
@@ -1952,11 +1953,15 @@ class SettingsPage(QWidget):
         self.node_btn.setText("同步中…")
         self.nodes_sync_requested.emit()
 
-    def _save_ding(self, *_):
+    def _commit_ding(self) -> None:
+        """把钉钉设置从控件写进 cfg（不发信号）。"""
         self.cfg.setdefault("dingtalk", {})
         self.cfg["dingtalk"]["enabled"] = bool(self._notify_state.get("dingtalk", False))
         self.cfg["dingtalk"]["webhook"] = self.webhook_edit.text().strip()
         self.cfg["dingtalk"]["secret"] = self.secret_edit.text().strip()
+
+    def _save_ding(self, *_):
+        self._commit_ding()
         self.config_changed.emit()
 
     def _save_mirrors(self, *_):
@@ -1987,18 +1992,17 @@ class SettingsPage(QWidget):
         self.config_changed.emit()
         self.mirrors_changed.emit()
 
-    def _save_proxy(self, *_):
+    def _commit_proxy(self) -> str:
+        """把代理设置从控件写进 cfg，返回代理地址（供调用方判断提示文案）。"""
         pc = self.cfg.setdefault("proxy", {})
-        mode = self.proxy_mode.value() or "auto"
-        pc["mode"] = mode
+        pc["mode"] = self.proxy_mode.value() or "auto"
         # 控件是逐个创建的，构造期若信号提前触发，后面的控件还不存在
         if not hasattr(self, "proxy_edit") or not hasattr(self, "ports_edit"):
-            return
+            return ""
         url = self.proxy_edit.text().strip()
         pc["url"] = url
-        raw_ports = self.ports_edit.text().replace("，", ",")
         ports, seen = [], set()
-        for chunk in raw_ports.split(","):
+        for chunk in self.ports_edit.text().replace("，", ",").split(","):
             try:
                 p = int(chunk.strip())
             except (TypeError, ValueError):
@@ -2009,7 +2013,14 @@ class SettingsPage(QWidget):
         # 顶层 proxy_ports 才是 resolve_proxy()/detect_proxy() 读的那份；
         # 写进 proxy 子字典看着像存了，实际完全不生效。
         self.cfg["proxy_ports"] = ports
-        self.ports_edit.setText(", ".join(str(p) for p in ports))
+        return url
+
+    def _save_proxy(self, *_):
+        mode = self.proxy_mode.value() or "auto"
+        url = self._commit_proxy()
+        if not hasattr(self, "proxy_edit") or not hasattr(self, "ports_edit"):
+            return
+        self.ports_edit.setText(", ".join(str(p) for p in (self.cfg.get("proxy_ports") or [])))
         self.ports_row.setVisible(mode == "auto")
         self.proxy_addr_row.setVisible(mode == "manual")
         if url.lower().startswith("socks"):
@@ -2021,6 +2032,19 @@ class SettingsPage(QWidget):
                 "仅支持 http://（SOCKS5 请在本机转成 HTTP 端口）；带密码写成 http://用户名:密码@主机:端口")
         self.config_changed.emit()
         self.proxy_changed.emit()
+
+    def flush_edits(self) -> None:
+        """退出前提交还没失焦的文本框（webhook / 密钥 / 代理地址 / 探测端口）。
+
+        这些框只在 editingFinished 保存：敲完直接关窗口或从托盘退出，焦点没
+        离开就退出了，改动会丢。这里只写 cfg、不发信号、不重启代理，交给
+        调用方统一 save_config。
+        """
+        for fn in (self._commit_ding, self._commit_proxy):
+            try:
+                fn()
+            except Exception:
+                pass
 
     def _on_probe_mirrors(self) -> None:
         self.probe_btn.setEnabled(False)
@@ -2355,7 +2379,8 @@ class StrategyPage(QWidget):
         self.cfg["preserve"] = cur
         self.config_changed.emit()
 
-    def _save_extras(self) -> None:
+    def _commit_extras(self) -> None:
+        """把「默认保留的文件夹」输入框合并进 preserve（只写 cfg）。"""
         common = {n.lower() for n, _ in core.COMMON_PRESERVE}
         keep = [e for e in self.cfg.get("preserve", []) if str(e).lower() in common]
         seen = {str(e).lower() for e in keep}
@@ -2366,8 +2391,22 @@ class StrategyPage(QWidget):
                 keep.append(x)
                 seen.add(x.lower())
         self.cfg["preserve"] = keep
+
+    def _save_extras(self) -> None:
+        self._commit_extras()
         self.extra_edit.setText("，".join(self._preserve_extras()))
         self.config_changed.emit()
+
+    def flush_edits(self) -> None:
+        """退出前提交还没失焦的「默认保留的文件夹」输入框。
+
+        这个框只在 editingFinished 保存：敲完直接关窗口或从托盘退出，焦点没
+        离开就退出了，改动会丢。这里只写 cfg，交给调用方统一 save_config。
+        """
+        try:
+            self._commit_extras()
+        except Exception:
+            pass
 
     # ---------- 检查调度 / 超时 / 重试 / 备份 ----------
     def _save_scan_workers(self, *_):

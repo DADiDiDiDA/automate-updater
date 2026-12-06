@@ -123,6 +123,7 @@ class TrayIcon(QSystemTrayIcon):
         super().__init__(base_icon, parent)
         self.base_icon = base_icon
         self._updates = 0
+        self._problems = 0
         self._busy = False
         self._last_check = ""
         self._menu = ThemedMenu()
@@ -165,9 +166,20 @@ class TrayIcon(QSystemTrayIcon):
         self.autostart_toggled.emit(on)
 
     # ---------- 状态 ----------
-    def set_tooltip(self, last_check: str, updates: int) -> None:
+    def set_tooltip(self, last_check: str, updates: int, problems=None) -> None:
+        """托盘提示。updates 只算「有新版本」，problems 是「需要处理」
+        （未绑定仓库 / 本地有改动 / 检查失败 / 待选择）。
+
+        两者必须分开报：只有 problems 时如果说「全部已是最新」，用户就不会
+        去处理那一行未绑定仓库的程序，属于误导。
+
+        problems 传 None 表示「沿用上次的值」：更新完成、排队等场景只改了
+        可更新数量，未绑定的程序并没有消失，不能顺手把它清零。
+        """
         self._last_check = last_check or self._last_check
         self._updates = int(updates or 0)
+        if problems is not None:
+            self._problems = max(0, int(problems or 0))
         when = _elapsed_text(self._last_check)
         if self._last_check:
             when = f"{when}（{_stamp_text(self._last_check)}）"
@@ -176,6 +188,10 @@ class TrayIcon(QSystemTrayIcon):
             lines.append("正在检查中…")
         elif self._updates > 0:
             lines.append(f"{self._updates} 个程序有新版本")
+            if self._problems > 0:
+                lines.append(f"另有 {self._problems} 个需要处理")
+        elif self._problems > 0:
+            lines.append(f"{self._problems} 个程序需要处理")
         else:
             lines.append("全部已是最新")
         self.setToolTip("\n".join(lines))
@@ -192,7 +208,7 @@ class TrayIcon(QSystemTrayIcon):
         if busy and label:
             self.setToolTip(f"{core.APP_NAME}\n{label}")
         else:
-            self.set_tooltip(self._last_check, self._updates)
+            self.set_tooltip(self._last_check, self._updates, self._problems)
 
     def notify(self, title: str, body: str, msec: int = 6000) -> None:
         try:

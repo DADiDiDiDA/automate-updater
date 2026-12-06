@@ -772,10 +772,9 @@ class MainWindow(QWidget):
             self.page_settings.set_mirror_results(ranked, error)
             self.page_settings.set_network_info(self._net_text.replace("\n", "　|　"))
         if self.tray is not None:
+            n_upd, n_prob = core.item_counts(self.items)
             self.tray.set_tooltip(self.engine.records.get("last_scan", ""),
-                                  sum(1 for i in self.items
-                                      if i.status == "update"
-                                      or (i.status == "unknown" and i.scanned)))
+                                  n_upd, n_prob)
         self._refresh_net_info()
 
     def _sync_nodes(self, force: bool = True) -> None:
@@ -1262,6 +1261,12 @@ class MainWindow(QWidget):
         finally:
             # 保存失败不能阻断退出（否则下次退出因 _shutting_down 直接 return，再也退不掉）
             try:
+                # 先把还在输入框里、没失焦的文本收进 cfg，再统一写盘
+                for page in (getattr(self, "page_settings", None),
+                             getattr(self, "page_strategy", None)):
+                    fn = getattr(page, "flush_edits", None) if page is not None else None
+                    if callable(fn):
+                        fn()
                 self._save_cfg()
             except Exception:
                 pass
@@ -1331,8 +1336,9 @@ class MainWindow(QWidget):
         self.page_home.last_scan_time = self.engine.records.get("last_scan", "—") or "—"
         self.page_home.refresh_stats()
         if self.tray is not None:
-            upd = sum(1 for i in items if i.status == "update")
-            self.tray.set_tooltip(self.engine.records.get("last_scan", ""), upd)
+            n_upd, n_prob = core.item_counts(items)
+            self.tray.set_tooltip(self.engine.records.get("last_scan", ""),
+                                  n_upd, n_prob)
         self._update_brand()
 
     def start_scan(self, silent: bool = False) -> None:
@@ -1410,7 +1416,9 @@ class MainWindow(QWidget):
         self.page_strategy.set_items(self.items)
         upd = [i for i in items
                if i.status == "update" or (i.status == "unknown" and i.scanned)]
-        errs = [i for i in items if i.status == "error"]
+        # 「需要处理」与「有新版本」是两件事：未绑定仓库、本地有未提交改动、
+        # 检查失败、待选择都不在 upd 里，但也不能说成「全部已是最新」。
+        n_prob = core.item_counts(items)[1]
         cancelled = self.engine.cancel.is_set()
         # 完整跑完一轮才记为「今天已检查」：中途取消/失败的话，下次启动还会补一次
         if not cancelled:
@@ -1421,7 +1429,8 @@ class MainWindow(QWidget):
                 pass
         if self.tray is not None:
             self.tray.set_busy(False)
-            self.tray.set_tooltip(self.engine.records.get("last_scan", ""), len(upd))
+            self.tray.set_tooltip(self.engine.records.get("last_scan", ""),
+                                  len(upd), n_prob)
         self._update_brand()
         # 命令行任务自行决定通知/更新/退出，不走下面的普通后台自动更新分支
         if self._cli_on_scan_done(items):
@@ -1435,10 +1444,13 @@ class MainWindow(QWidget):
                 return
             if cancelled:
                 self.toast.show_text("已停止检查，结果不完整", ok=False)
-            elif errs and not upd:
-                self.toast.show_text(f"检查完成：{len(errs)} 个程序未能确认", ok=False)
+            elif upd and n_prob:
+                self.toast.show_text(
+                    f"检查完成：{len(upd)} 个有新版本，{n_prob} 个需要处理")
             elif upd:
                 self.toast.show_text(f"检查完成：{len(upd)} 个程序有新版本")
+            elif n_prob:
+                self.toast.show_text(f"检查完成：{n_prob} 个程序需要处理", ok=False)
             else:
                 self.toast.show_text("检查完成：全部已是最新")
             return
@@ -1651,10 +1663,10 @@ class MainWindow(QWidget):
             if it.state == "done":
                 it.status = "latest"
         self.page_home.refresh_stats()
-        left = sum(1 for i in self.items
-                   if i.status == "update" or (i.status == "unknown" and i.scanned))
+        left = core.item_counts(self.items)[0]
         if self.tray is not None:
             self.tray.set_busy(False)
+            # 只改了「可更新」，未绑定的程序并没有消失 → problems 沿用上次
             self.tray.set_tooltip(self.engine.records.get("last_scan", ""), left)
         # 队列：攒齐所有批次再统一发一次通知（以前每批弹一条，还会重跑时清掉「停止」）
         self._running_targets = []
@@ -1910,10 +1922,9 @@ class MainWindow(QWidget):
         self.toast.show_text(f"已排除「{info}」及其子文件夹，重新扫描中…")
         QTimer.singleShot(200, self.start_scan)
         if self.tray is not None:
+            n_upd, n_prob = core.item_counts(self.items)
             self.tray.set_tooltip(self.engine.records.get("last_scan", ""),
-                                  sum(1 for i in self.items
-                                      if i.status == "update"
-                                      or (i.status == "unknown" and i.scanned)))
+                                  n_upd, n_prob)
 
     def _save_cfg(self) -> None:
         self.cfg.setdefault("ui", {})["preset"] = THEME.preset

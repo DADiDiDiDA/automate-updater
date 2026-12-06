@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.25"
+APP_VERSION = "1.6.26"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -1547,6 +1547,29 @@ class Item:
 
 
 # ==================================================================== 扫描
+
+# 状态归类：界面标题、托盘提示、完成提示、摘要必须用同一套口径，
+# 否则会出现「首页说 3 个需要处理、托盘说全部已最新」这种自相矛盾。
+PROBLEM_STATUS = ("error", "skip", "unbound", "choose")
+
+
+def item_counts(items) -> tuple[int, int]:
+    """返回 (可更新数, 需要处理数)。
+
+    - 可更新：status == update，或状态未知但已经扫过（拿不到远端版本）
+    - 需要处理：检查失败 / 本地有改动 / 未绑定仓库 / 待选择安装包
+    两者互不包含：「待选择」不是可更新（还没决定装哪个），但必须算需要处理。
+    """
+    upd = 0
+    prob = 0
+    for it in items or ():
+        st = getattr(it, "status", "")
+        if st == "update" or (st == "unknown" and getattr(it, "scanned", False)):
+            upd += 1
+        if st in PROBLEM_STATUS:
+            prob += 1
+    return upd, prob
+
 
 class Engine:
     """扫描 / 更新引擎。所有耗时操作都可取消，并通过回调上报进度。"""

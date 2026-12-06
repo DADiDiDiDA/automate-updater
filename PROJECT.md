@@ -305,3 +305,14 @@ python app.py --tray          # 后台静默启动（开机自启用这个）
   Miuix `#FCFCFD`；新增 `#tonal`（重新检查）与输入框 hover 描边。
 - 设置行：内边距 17/14、行距 14、最小高 64、分组标题 `(4,12,0,2)`。
 - 回归：`_test/verify_au_v1625.py`（19 项）；`_audit_buttons` 全过；历史 1.6.4–1.6.24 全绿。
+
+## v1.6.26 补记：退出前 flush 输入框
+
+- 文本框一律只在 `editingFinished` 保存（`webhook_edit` / `secret_edit` / `proxy_edit` /
+  `ports_edit` / `extra_edit`）。用户敲完直接关窗口或从托盘退出，焦点不离开就退出，
+  改动会丢——`_shutdown()` 在 `_save_cfg()` 之前调用两个页面的 `flush_edits()`。
+- 写入逻辑统一成 `_commit_ding()` / `_commit_proxy()` / `_commit_extras()`（只写 cfg），
+  正式保存函数 = commit + `config_changed.emit()`。`flush_edits()` 只调 commit：
+  不发信号、不重启代理探测，否则退出时会多跑一轮网络探测。
+- 新增文本框时照这个模式补：先写进 `_commit_*`，再让 `_save_*` 调它，
+  最后把 commit 加进对应页面的 `flush_edits()`。
