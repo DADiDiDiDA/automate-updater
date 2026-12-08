@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.28"
+APP_VERSION = "1.6.29"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -234,6 +234,9 @@ def default_config() -> dict:
         "install_mode_map": {},                # 程序名(小写) → clean/overwrite/wipe/incremental（缺省跟随全局）
         "proxy_ports": list(DEFAULT_PROXY_PORTS),
         "proxy": {"mode": "auto", "url": ""},   # auto 自动探测 | manual 手动指定 | off 不用
+        # GitHub Personal Access Token：填了之后 API 限额从匿名 60 次/小时提到 5000 次/小时，
+        # 只发给 api.github.com 本体（直连 / 本地代理），绝不下发给第三方镜像，防止 token 泄漏
+        "github_token": "",
         "manual_versions": {},                  # 程序名(小写) → 手动标记的本地版本
         "mirrors": {
             "enabled": True,                 # 默认开启镜像加速
@@ -1171,15 +1174,19 @@ def probe_mirrors(mirrors, wait: float | None = None, workers: int = 0,
 
 
 def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
-              deadline: float = 0, err_out: list | None = None):
+              deadline: float = 0, err_out: list | None = None, token: str = ""):
     """请求 JSON：代理 → 最快镜像 → 直连 → 其余镜像，带总时限。
 
     以前是「直连 + 12 个镜像 × 20s × 2 次重试」串行回退，最坏要 8 分钟，
     而且完全没有用上测速结果。现在 mirrors 已由 Engine.mirrors() 把 chosen
     排到首位，并对整条回退链加一个总 deadline。
+
+    token（GitHub PAT）只在请求官方 URL 本体时附带（直连与本地代理转发）；
+    第三方镜像 / 加速节点一律不发，避免凭证经他人服务器中转被收集。
     """
     ms = [m for m in (mirrors or []) if m]
     preferred = ms[0] if ms else None
+    token = (token or "").strip()
     # (proxy, url, 是否官方直连)
     cands = []
     if proxy:
@@ -1193,9 +1200,11 @@ def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
         if deadline and time.time() > deadline:
             return None
         for _ in range(max(1, retries)):
+            hdr = {"Accept": "application/vnd.github+json"}
+            if token and u == url:           # 官方 URL 本体（含本地代理转发），镜像除外
+                hdr["Authorization"] = f"Bearer {token}"
             try:
-                with http_get(u, proxy=px, timeout=10,
-                              headers={"Accept": "application/vnd.github+json"}) as r:
+                with http_get(u, proxy=px, timeout=10, headers=hdr) as r:
                     return json.load(r)
             except urllib.error.HTTPError as e:
                 # 只有官方源的 404 才算「资源不存在」；镜像/代理 404 说明它不支持该路径，
@@ -2194,12 +2203,20 @@ class Engine:
             return it
         prox = self.proxy
         errs: list = []
+        token = str(self.cfg.get("github_token") or "").strip()
         latest = http_json(f"https://api.github.com/repos/{it.repo}/releases/latest", prox,
-                           self.top_mirrors(6), deadline=time.time() + 45, err_out=errs)
+                           self.top_mirrors(6), deadline=time.time() + 45, err_out=errs,
+                           token=token)
         if not latest:
             it.status = "error"
-            why = "HTTP 403/429 = GitHub API 匿名限流（每 IP 每小时 60 次），会随时间自动恢复" \
-                if errs else "网络不可达或全部线路超时"
+            if errs:
+                if token:
+                    why = "HTTP 403/429 = GitHub API 限流或 Token 已失效，可在设置里换一个新 Token"
+                else:
+                    why = "HTTP 403/429 = GitHub API 匿名限流（每 IP 每小时 60 次）；" \
+                          "可在设置里填 GitHub Token 提到 5000 次/小时"
+            else:
+                why = "网络不可达或全部线路超时"
             it.detail = f"查询 {it.repo} 失败（{why}）"
             return it
         tag = latest.get("tag_name", "") or ""

@@ -1920,6 +1920,17 @@ class SettingsPage(QWidget):
         self.mirror_row = self._row(lay, "link", "镜像地址", self._mirror_addr_desc(),
                                     self.mirror_btn)
 
+        # ---- GitHub Token：匿名 API 限额 60 次/小时，多程序一起查很容易触发 403/429 ----
+        self.token_edit = SecretEdit(str(self.cfg.get("github_token") or ""),
+                                     "ghp_… / github_pat_…（留空 = 匿名访问）", 330)
+        self.token_edit.editingFinished.connect(self._save_token)
+        self.token_row = self._row(
+            lay, "key", "GitHub Token",
+            "检查更新走 GitHub API，匿名每小时只有 60 次，程序多了容易碰到 403/429；"
+            "在 github.com/settings/tokens 生成一个 Token 填进来（无需勾选任何权限），"
+            "限额提到 5000 次/小时。Token 只发送给 GitHub 官方接口，不会经过第三方镜像",
+            self.token_edit)
+
         # 社区节点：每天自动同步一次，和手动列表一起参与测速；「查看…」看全部节点明细
         nbox = QWidget()
         flat(nbox)
@@ -2033,14 +2044,25 @@ class SettingsPage(QWidget):
         self.config_changed.emit()
         self.proxy_changed.emit()
 
+    def _commit_token(self) -> None:
+        """只把 Token 从控件写进 cfg（不发信号，供 flush_edits 退出兜底）。"""
+        if not hasattr(self, "token_edit"):
+            return
+        self.cfg["github_token"] = self.token_edit.text().strip()
+
+    def _save_token(self) -> None:
+        """GitHub Token 失焦提交：写 cfg 并落盘，下一轮扫描立即生效（Engine 读活配置）。"""
+        self._commit_token()
+        self.config_changed.emit()
+
     def flush_edits(self) -> None:
-        """退出前提交还没失焦的文本框（webhook / 密钥 / 代理地址 / 探测端口）。
+        """退出前提交还没失焦的文本框（webhook / 密钥 / 代理地址 / 探测端口 / Token）。
 
         这些框只在 editingFinished 保存：敲完直接关窗口或从托盘退出，焦点没
         离开就退出了，改动会丢。这里只写 cfg、不发信号、不重启代理，交给
         调用方统一 save_config。
         """
-        for fn in (self._commit_ding, self._commit_proxy):
+        for fn in (self._commit_ding, self._commit_proxy, self._commit_token):
             try:
                 fn()
             except Exception:

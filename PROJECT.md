@@ -79,6 +79,7 @@ app.py  ──>  pages.py  ──>  widgets.py ──> theme.py / backdrop.py
 | `roots[]` | `path` · `exclude[]`（只写文件夹名）· `depth` · `enabled` |
 | `preserve` / `preserve_map` | 全局保留关键词；程序名(小写) → `{"custom": true, "list": [...]}`。v1.6.10 起是「名字含关键词」模糊匹配；`config.version` 升到 4（删 data/logs/3rdparty、加 settings）、5（删 configs、saves 改 save）、6（settings 改成词根 setting）各做一次一次性替换，只换默认值、用户自定义原样保留；v6 之后自己填的 `settings` 不再被改写 |
 | `proxy_ports` / `proxy` | 探测端口表；`mode` = auto / manual / off，`url`（**仅 `http://`**） |
+| `github_token` | GitHub PAT（默认空 = 匿名，60 次/小时）。随 v1.6.29 加入：`http_json()` 只在请求官方 `api.github.com` 本体（直连 / 本地代理转发）时附带 `Authorization: Bearer`，**镜像与社区节点一律不发**，防止凭证经第三方中转泄漏 |
 | `manual_versions` | 程序名(小写) → 手动标记的本地版本。**更新成功后必须清除**，否则会压住 `records.versions` 里的新版本（见第 8 节） |
 | `mirrors` | `enabled` · `list`（用户可编辑）· `seeded` · `daily_check` · `chosen` · `ranking`([[毫秒, url]]，`-1` = 未响应) · `ranking_sig`（候选 md5）· `auto_nodes` · `nodes_url` · `nodes` · `nodes_fetched` · `nodes_attempt` · `nodes_error` · `probe_before` · `daily` |
 | `update` | `timeout_min`(10) · `install_mode`(clean/overwrite/wipe/incremental，默认 clean) · `retry_on_locked` · `retry_wait_min` · `scan_workers`（同时检查数，默认 3、夹到 1–6） |
