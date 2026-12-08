@@ -822,6 +822,17 @@ def _config_mtimes() -> dict:
     return out
 
 
+def _cfg_diag(msg: str) -> None:
+    """配置诊断日志（config.save.log）：排查 github_token 等键在 load/save 链路丢失。"""
+    try:
+        with open(os.path.join(config_dir(), "config.save.log"), "a",
+                  encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()} "
+                    f"DIAG {msg}\n")
+    except Exception:
+        pass
+
+
 def load_config() -> dict:
     global _CFG_LOADED_MTIME_NS, _CFG_LOADED_MTIMES
     base = default_config()
@@ -842,6 +853,9 @@ def load_config() -> dict:
                 shutil.copy2(up, up + ".corrupt")
             except Exception:
                 pass
+        _cfg_diag(f"load user层 disk={os.path.getsize(up)}B json={'ok' if isinstance(disk, dict) else 'FAIL'} "
+                  f"token={'set' if str(disk.get('github_token') or '') else 'empty'} "
+                  f"cfg_token={'set' if str(cfg.get('github_token') or '') else 'empty'}")
     elif os.path.exists(p):
         # 迁移老安装：只有展开层时，把它和当前默认值做差，等价于用户层
         disk = _read_json(p)
@@ -978,6 +992,18 @@ def save_config(cfg: dict) -> None:
 
         # 先写用户层（权威），再写展开层（兼容）；崩在中间也不会丢用户设置
         delta = config_delta(default_config(), cfg)
+        try:
+            dtk = delta.get("github_token")
+            if _is_remove(dtk):
+                dtk_state = "REMOVE"
+            elif str(dtk or ""):
+                dtk_state = "set"
+            else:
+                dtk_state = "absent"
+            _cfg_diag(f"save cfg_token={'set' if str(cfg.get('github_token') or '') else 'empty'} "
+                      f"delta_token={dtk_state}")
+        except Exception:
+            pass
         for path, payload in ((user_dst, delta), (dst, cfg)):
             tmp = "%s.%d.tmp" % (path, os.getpid())
             with open(tmp, "w", encoding="utf-8") as f:
