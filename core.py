@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.27"
+APP_VERSION = "1.6.28"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -636,24 +636,24 @@ def parse_nodes_ts(text: str) -> list[str]:
 
 
 def all_mirror_candidates(cfg: dict) -> list[str]:
-    """参与测速/下载的全部加速地址：手动列表 + 每天自动同步的社区节点。"""
+    """参与测速/下载的全部加速地址：手动列表 + 每天自动同步的社区节点。
+
+    社区节点是远端文本原样抓来的，可能不带尾斜杠；下载/API 拼接处都做了
+    rstrip+"/" 兜底，但 git insteadOf 这类「整串塞进参数」的拼接方式兜不住
+    （曾经拼出 https://gh.monlor.comhttps://github.com/... 导致 git 型程序
+    必然检查失败）。所以在源头统一规范化，任何消费方拿到的都保证带尾斜杠。
+    """
     m = cfg.get("mirrors") or {}
     out, seen = [], set()
-    for u in mirror_list(cfg):
-        key = u.rstrip("/")
-        if key not in seen:
-            seen.add(key)
-            out.append(u)
-    if not isinstance(m, dict) or not m.get("enabled", True):
-        return out                      # 总开关关掉时社区节点也一并停用
-    if m.get("auto_nodes", True):
-        for u in (m.get("nodes") or []):
-            if not isinstance(u, str) or not u:
-                continue
-            key = u.rstrip("/")
-            if key not in seen:
-                seen.add(key)
-                out.append(u)
+    raw_list = list(mirror_list(cfg))
+    if isinstance(m, dict) and m.get("enabled", True) and m.get("auto_nodes", True):
+        raw_list += [u for u in (m.get("nodes") or [])
+                     if isinstance(u, str) and u]
+    for u in raw_list:
+        n = normalize_mirror(u) or u.rstrip("/")
+        if n and n not in seen:
+            seen.add(n)
+            out.append(n)
     return out
 
 
@@ -1171,7 +1171,7 @@ def probe_mirrors(mirrors, wait: float | None = None, workers: int = 0,
 
 
 def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
-              deadline: float = 0):
+              deadline: float = 0, err_out: list | None = None):
     """请求 JSON：代理 → 最快镜像 → 直连 → 其余镜像，带总时限。
 
     以前是「直连 + 12 个镜像 × 20s × 2 次重试」串行回退，最坏要 8 分钟，
@@ -1202,6 +1202,10 @@ def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
                 # 应继续回退到下一个候选，否则一个坏镜像会挡住官方直连
                 if e.code == 404 and official:
                     return None
+                # 403/429 通常是 GitHub API 匿名限流（每 IP 每小时 60 次），透出给调用方，
+                # 别再笼统写成「网络或限流」让用户猜
+                if e.code in (403, 429) and err_out is not None:
+                    err_out.append(f"HTTP {e.code}")
             except Exception:
                 pass
     return None
@@ -2189,11 +2193,14 @@ class Engine:
             it.status = "unbound"
             return it
         prox = self.proxy
+        errs: list = []
         latest = http_json(f"https://api.github.com/repos/{it.repo}/releases/latest", prox,
-                           self.top_mirrors(6), deadline=time.time() + 45)
+                           self.top_mirrors(6), deadline=time.time() + 45, err_out=errs)
         if not latest:
             it.status = "error"
-            it.detail = f"查询 {it.repo} 失败（网络或限流）"
+            why = "HTTP 403/429 = GitHub API 匿名限流（每 IP 每小时 60 次），会随时间自动恢复" \
+                if errs else "网络不可达或全部线路超时"
+            it.detail = f"查询 {it.repo} 失败（{why}）"
             return it
         tag = latest.get("tag_name", "") or ""
         assets = latest.get("assets") or []
@@ -2275,7 +2282,10 @@ class Engine:
         attempts.append(("直连", base_cfg))
         mirror = self.ensure_mirror()
         if mirror and is_https_github(repo):
-            attempts.append(("镜像", base_cfg + ["-c", f"url.{mirror}https://github.com/.insteadOf=https://github.com/"]))
+            # insteadOf 的 base 必须带尾斜杠；即使上面源头规范化了，这里也兜底——
+            # 防止以后有人从别的路径（旧配置缓存、测速缓存）拿到未规范化的值
+            base = mirror.rstrip("/") + "/"
+            attempts.append(("镜像", base_cfg + ["-c", f"url.{base}https://github.com/.insteadOf=https://github.com/"]))
         last = ""
         for label, cfg in attempts:
             if self.cancel.is_set():
