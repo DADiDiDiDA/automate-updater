@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.29"
+APP_VERSION = "1.6.30"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -1236,6 +1236,9 @@ def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
                 # 只有官方源的 404 才算「资源不存在」；镜像/代理 404 说明它不支持该路径，
                 # 应继续回退到下一个候选，否则一个坏镜像会挡住官方直连
                 if e.code == 404 and official:
+                    # 记入 err_out 让调用方区分「仓库不存在/没有正式版」与网络故障
+                    if err_out is not None:
+                        err_out.append("HTTP 404")
                     return None
                 # 403/429 通常是 GitHub API 匿名限流（每 IP 每小时 60 次），透出给调用方，
                 # 别再笼统写成「网络或限流」让用户猜
@@ -2229,22 +2232,51 @@ class Engine:
             return it
         prox = self.proxy
         errs: list = []
+        premark = ""
         token = str(self.cfg.get("github_token") or "").strip()
         latest = http_json(f"https://api.github.com/repos/{it.repo}/releases/latest", prox,
                            self.top_mirrors(6), deadline=time.time() + 45, err_out=errs,
                            token=token)
         if not latest:
-            it.status = "error"
-            if errs:
+            if "HTTP 404" in errs:
+                # latest 接口对「全是预发布版」的仓库返回 404（MaaPetit 这类 bot 发布流），
+                # 回退到发布列表：正式版优先，没有正式版就取最新预发布，不再误报网络问题
+                rels = http_json(f"https://api.github.com/repos/{it.repo}/releases?per_page=20",
+                                 prox, self.top_mirrors(6), deadline=time.time() + 45,
+                                 token=token)
+                if rels is None:
+                    it.status = "error"
+                    it.detail = f"查询 {it.repo} 失败（网络不可达或全部线路超时）"
+                    return it
+                if not rels:
+                    it.status = "error"
+                    it.detail = f"查询 {it.repo} 失败（仓库不存在或没有任何发布版本）"
+                    return it
+                # 列表按时间倒序：先找正式版（预发布不顶掉稳定版）；一个正式版都没有
+                # 才取最新的预发布——用户绑定了这个仓库就是要跟它的更新
+                latest = next((r for r in rels
+                               if not r.get("draft") and not r.get("prerelease")), None)
+                if latest is None:
+                    latest = next((r for r in rels if not r.get("draft")), None)
+                if latest is None:
+                    it.status = "error"
+                    it.detail = f"该仓库只有草稿，未纳入检查"
+                    return it
+                if latest.get("prerelease"):
+                    premark = "　· 预发布版"
+            elif errs:
                 if token:
                     why = "HTTP 403/429 = GitHub API 限流或 Token 已失效，可在设置里换一个新 Token"
                 else:
                     why = "HTTP 403/429 = GitHub API 匿名限流（每 IP 每小时 60 次）；" \
                           "可在设置里填 GitHub Token 提到 5000 次/小时"
+                it.status = "error"
+                it.detail = f"查询 {it.repo} 失败（{why}）"
+                return it
             else:
-                why = "网络不可达或全部线路超时"
-            it.detail = f"查询 {it.repo} 失败（{why}）"
-            return it
+                it.status = "error"
+                it.detail = f"查询 {it.repo} 失败（网络不可达或全部线路超时）"
+                return it
         tag = latest.get("tag_name", "") or ""
         assets = latest.get("assets") or []
         pattern = it.asset_regex or (it.version_spec or {}).get("asset_regex", "")
@@ -2285,6 +2317,7 @@ class Engine:
         if not it.local:
             it.local = recorded
         mark = "　· 手动标记" if it.local_manual else ""
+        mark += premark
         if not tag:
             it.status = "error"
             it.detail = "该仓库没有发布版本"
@@ -2302,11 +2335,11 @@ class Engine:
             more = f" 等 {len(it.asset_options)} 个" if len(it.asset_options) > 3 else ""
             if not it.local or ver_gt(tag, it.local):
                 it.status = "choose"
-                it.detail = f"{tag} 有多个安装包（{names}{more}），右键选择要下载的文件"
+                it.detail = f"{tag} 有多个安装包（{names}{more}）{premark}，右键选择要下载的文件"
                 return it
         if not it.local:
             it.status = "unknown"
-            it.detail = f"本地版本未知，最新 {tag}（可直接更新）"
+            it.detail = f"本地版本未知，最新 {tag}（可直接更新）{premark}"
             return it
         if ver_gt(tag, it.local):
             it.status = "update"
