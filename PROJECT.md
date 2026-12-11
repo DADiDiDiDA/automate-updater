@@ -317,3 +317,26 @@ python app.py --tray          # 后台静默启动（开机自启用这个）
   不发信号、不重启代理探测，否则退出时会多跑一轮网络探测。
 - 新增文本框时照这个模式补：先写进 `_commit_*`，再让 `_save_*` 调它，
   最后把 commit 加进对应页面的 `flush_edits()`。
+
+## v1.6.27 ~ v1.6.30 补记：徽章行高 / 镜像规范化 / GitHub Token / 预发布回退
+
+- **`_git_fetch` 的 insteadOf 必须 `rstrip("/") + "/"`**（v1.6.28）：社区节点抓下来可能缺尾斜杠，
+  `url.{mirror}https://github.com/` 整串拼接会产出 `gh.xxx.comhttps://github.com/...` 坏 URL。
+  现在 `all_mirror_candidates` 源头统一 `normalize_mirror`（补 scheme / 尾斜杠 / 去重），
+  `_git_fetch` 拼接点再兜底一次。
+- **GitHub Token（v1.6.29）**：配置顶层 `github_token`。`http_json(..., token="")` 只在
+  `u == url`（官方 URL 本体：直连 + 本地代理转发）时附带 `Authorization: Bearer`，
+  镜像候选（`m.rstrip("/")+"/"+url`）**一律不带**，防凭证经第三方中转。`_scan_release`
+  从 `cfg["github_token"]` 读活值 → 改设置后下一轮扫描即生效，不用重启。
+  设置页输入框走 `SecretEdit`（密码模式 + 显示切换），`_commit_token` 供 `flush_edits` 兜底。
+- **`/releases/latest` 404 回退（v1.6.30）**：GitHub 对「没有任何正式版」的仓库返回 404
+  （全是 prerelease 的 bot 发布流，如 MaaPetit）。`http_json` 把官方 404 记进 `err_out`
+  （`"HTTP 404"`），`_scan_release` 据此回退 `releases?per_page=20`：先找
+  `not draft and not prerelease`，都没有才取最新非 draft 预发布并置 `premark = "　· 预发布版"`。
+  **注意 `premark` 要拼进所有提前 return 的分支**（choose / unknown / update / latest）。
+- **配置诊断日志**：`_cfg_diag()` 只写两种真丢信号——`LOST-ON-LOAD`（磁盘有 token、
+  读进 cfg 为空）、`LOST-ON-SAVE`（cfg 有 token 但 delta 是 `__au_remove__` 墓碑）。
+  平时零噪音，避免把 300 行的审计日志挤满。**`load_config` 里 disk 可能是坏 JSON 的
+  `None`，诊断代码不得直接 `.get()`**（v1.6.30 修过一次启动崩溃）。
+- 回归：`_test/verify_au_v1629.py` 35 项（Token 头分支 / 代理与镜像 / 配置兼容 /
+  404 回退 7 分支 / 设置页保存链路 / 坏配置不崩）、`verify_au_v1625`(36)、`verify_au_v1619`(53)。

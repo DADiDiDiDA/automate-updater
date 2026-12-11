@@ -853,9 +853,17 @@ def load_config() -> dict:
                 shutil.copy2(up, up + ".corrupt")
             except Exception:
                 pass
-        _cfg_diag(f"load user层 disk={os.path.getsize(up)}B json={'ok' if isinstance(disk, dict) else 'FAIL'} "
-                  f"token={'set' if str(disk.get('github_token') or '') else 'empty'} "
-                  f"cfg_token={'set' if str(cfg.get('github_token') or '') else 'empty'}")
+        # 诊断：只有「磁盘上有 token、读进来却没有」才是真正的丢失信号；
+        # 匿名日常（两处都空）不记，避免把 300 行的审计日志挤满
+        try:
+            d = disk if isinstance(disk, dict) else {}
+            d_tk = str(d.get("github_token") or "")
+            c_tk = str(cfg.get("github_token") or "")
+            if d_tk and not c_tk:
+                _cfg_diag(f"LOST-ON-LOAD user层有 Token 但 cfg 为空 "
+                          f"json={'ok' if isinstance(disk, dict) else 'FAIL'}")
+        except Exception:
+            pass
     elif os.path.exists(p):
         # 迁移老安装：只有展开层时，把它和当前默认值做差，等价于用户层
         disk = _read_json(p)
@@ -992,16 +1000,10 @@ def save_config(cfg: dict) -> None:
 
         # 先写用户层（权威），再写展开层（兼容）；崩在中间也不会丢用户设置
         delta = config_delta(default_config(), cfg)
+        # 诊断：只在「内存里有 token、delta 却要删掉它」这种异常时记一笔
         try:
-            dtk = delta.get("github_token")
-            if _is_remove(dtk):
-                dtk_state = "REMOVE"
-            elif str(dtk or ""):
-                dtk_state = "set"
-            else:
-                dtk_state = "absent"
-            _cfg_diag(f"save cfg_token={'set' if str(cfg.get('github_token') or '') else 'empty'} "
-                      f"delta_token={dtk_state}")
+            if str(cfg.get("github_token") or "") and _is_remove(delta.get("github_token")):
+                _cfg_diag("LOST-ON-SAVE delta 里出现 github_token 墓碑")
         except Exception:
             pass
         for path, payload in ((user_dst, delta), (dst, cfg)):
