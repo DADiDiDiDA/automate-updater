@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import copy
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import errno
 import glob
 import hashlib
 import hmac
@@ -40,7 +41,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.31"
+APP_VERSION = "1.6.32"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -823,12 +824,23 @@ def _config_mtimes() -> dict:
 
 
 def _cfg_diag(msg: str) -> None:
-    """配置诊断日志（config.save.log）：排查 github_token 等键在 load/save 链路丢失。"""
+    """配置诊断日志（config.save.log）：排查 github_token 等键在 load/save 链路丢失。
+
+    只在异常分支触发，但坏配置会反复触发（每次保存都写一行），加个截断防无限增长。
+    """
     try:
-        with open(os.path.join(config_dir(), "config.save.log"), "a",
-                  encoding="utf-8") as f:
+        log = os.path.join(config_dir(), "config.save.log")
+        with open(log, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} pid={os.getpid()} "
                     f"DIAG {msg}\n")
+        try:
+            with open(log, encoding="utf-8") as f:
+                lines = f.readlines()
+            if len(lines) > 200:
+                with open(log, "w", encoding="utf-8") as f:
+                    f.writelines(lines[-200:])
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -1409,6 +1421,16 @@ def download(url: str, dest: str, proxy, mirrors, progress_cb=None, cancel=None,
                 last_err = str(e)
                 content_err = last_err
                 break                            # 这个源给的不是目标文件
+            except OSError as e:
+                # 磁盘写满：续传/换源都救不了（目标盘没空间），直接报人话失败，
+                # 不再空跑 DOWNLOAD_ATTEMPTS × len(cands) 轮
+                if e.errno == errno.ENOSPC or getattr(e, "winerror", None) == 112:
+                    download.last_error = "磁盘空间不足，清理后重试"
+                    return False
+                last_err = f"{type(e).__name__}: {e}"[:120]
+                if progressed:
+                    continue                     # 已经下了一部分：同源续传
+                break                            # 换下一个候选
             except Exception as e:
                 last_err = f"{type(e).__name__}: {e}"[:120]
                 if progressed:
