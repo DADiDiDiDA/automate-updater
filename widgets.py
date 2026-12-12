@@ -1232,7 +1232,11 @@ class ProgramRow(QFrame):
         m.addSeparator()
         act_excl = m.addAction("排除此文件夹（不再检查）")
 
-        act = m.exec(e.globalPos())
+        try:
+            act = m.exec(e.globalPos())
+        finally:
+            # 每次右键都新建菜单，不销毁会一直挂在行控件下面（实测常驻累积）
+            m.deleteLater()
         if act is None:
             return
         if act is act_update:
@@ -1562,6 +1566,17 @@ class ThemedCombo(QPushButton):
         painter.end()
 
     def _open(self) -> None:
+        # 每次展开都新建弹层，旧的不回收会一直挂在自己身上：反复点下拉
+        # 常驻内存越用越多（实测 30 次 +120 个 widget）。先关旧、断信号、
+        # deleteLater，再建新的。注意不能复用同一个弹层：items / current 会变。
+        old = getattr(self, "_popup", None)
+        if old is not None:
+            try:
+                old.picked.disconnect(self._on_pick)
+            except Exception:
+                pass
+            old.close()
+            old.deleteLater()
         self._popup = _PopupCard(self._items, self._key, self.width() + 26, self)
         self._popup.picked.connect(self._on_pick)
         self._popup.popup_at(self)

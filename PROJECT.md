@@ -340,3 +340,13 @@ python app.py --tray          # 后台静默启动（开机自启用这个）
   `None`，诊断代码不得直接 `.get()`**（v1.6.30 修过一次启动崩溃）。
 - 回归：`_test/verify_au_v1629.py` 35 项（Token 头分支 / 代理与镜像 / 配置兼容 /
   404 回退 7 分支 / 设置页保存链路 / 坏配置不崩）、`verify_au_v1625`(36)、`verify_au_v1619`(53)。
+
+## v1.6.31 补记：弹层常驻累积
+
+- **`ThemedCombo._open()` 必须先收旧弹层**：每次展开新建 `_PopupCard`（父级是下拉自身），
+  只覆盖 `self._popup` 不销毁 → 设置页反复点下拉，控件越攒越多（实测 30 次 +120）。
+  正确顺序：断开旧 `picked` 信号 → `close()` → `deleteLater()` → 再建新的。
+  不能复用同一个弹层：`items` / `current` 会变。
+- **`contextMenuEvent` 的 `ThemedMenu` 要 `try/finally: m.deleteLater()`**：
+  `exec()` 后 `if act is None: return` 会提前返回，销毁必须放在 `return` 之前且覆盖异常路径。
+  三个项目同构，日常检查器早有此处理，更新器 / 音频 v1.6.31 / v1.10.7 补齐。
