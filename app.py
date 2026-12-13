@@ -509,8 +509,16 @@ class MainWindow(QWidget):
         min_h = min(690, max(520, int(avail.height() * 0.88))) if avail else 690
         self.setMinimumSize(min_w, min_h)
         geo = (self.cfg.get("ui") or {}).get("geometry") or []
-        if len(geo) == 4:
-            x, y, w, h = (int(v) for v in geo)
+        # 几何数组被写坏（含 null / 字符串）时裸 int() 抛异常会让窗口构建失败、
+        # 程序打不开。取不到有效四元组就退回默认尺寸。
+        xywh = None
+        if isinstance(geo, (list, tuple)) and len(geo) == 4:
+            try:
+                xywh = tuple(int(v) for v in geo)
+            except (TypeError, ValueError, OverflowError):
+                xywh = None
+        if xywh is not None:
+            x, y, w, h = xywh
             if avail:
                 # 拔掉副屏后旧坐标可能整个落在屏幕外，先夹回当前屏幕
                 w = max(min_w, min(w, avail.width()))
