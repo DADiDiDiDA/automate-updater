@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.32"
+APP_VERSION = "1.6.33"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -510,6 +510,22 @@ def _normalize(cfg: dict) -> dict:
                 clean[k] = v
         clean_roots.append(clean)
     cfg["roots"] = clean_roots
+    # 最后一道类型守卫：上面是逐分组迁移，手改坏 JSON 把对象写成标量
+    # （如 "dingtalk": "oops"、"backup": 42）时，没覆盖到的键会让设置页 .get() 崩。
+    # 只按默认值的类型纠正，合法用户值一律不动。
+    base = default_config()
+    for k, defv in base.items():
+        if k == "version" or k not in cfg:
+            continue
+        cur = cfg[k]
+        if isinstance(defv, dict) and not isinstance(cur, dict):
+            cfg[k] = copy.deepcopy(defv)
+        elif isinstance(defv, list) and not isinstance(cur, list):
+            cfg[k] = copy.deepcopy(defv)
+        elif isinstance(defv, bool) and not isinstance(cur, bool):
+            cfg[k] = bool(cur) if isinstance(cur, (int, str)) else defv
+        elif isinstance(defv, str) and not isinstance(cur, str):
+            cfg[k] = defv
     return cfg
 
 
