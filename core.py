@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.33"
+APP_VERSION = "1.6.34"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -2288,9 +2288,18 @@ class Engine:
                     it.status = "error"
                     it.detail = f"查询 {it.repo} 失败（网络不可达或全部线路超时）"
                     return it
+                if not isinstance(rels, list):
+                    rels = []
                 if not rels:
                     it.status = "error"
                     it.detail = f"查询 {it.repo} 失败（仓库不存在或没有任何发布版本）"
+                    return it
+                # 镜像偶发混入 null / 非对象元素：先滤掉，再挑正式版，
+                # 否则 r.get() 会抛 AttributeError 打断整轮检查。
+                rels = [r for r in rels if isinstance(r, dict)]
+                if not rels:
+                    it.status = "error"
+                    it.detail = "发布信息格式异常（镜像返回了非预期内容）"
                     return it
                 # 列表按时间倒序：先找正式版（预发布不顶掉稳定版）；一个正式版都没有
                 # 才取最新的预发布——用户绑定了这个仓库就是要跟它的更新
@@ -2317,28 +2326,39 @@ class Engine:
                 it.status = "error"
                 it.detail = f"查询 {it.repo} 失败（网络不可达或全部线路超时）"
                 return it
-        tag = latest.get("tag_name", "") or ""
+        if not isinstance(latest, dict):
+            # 镜像/代理偶尔返回非对象 JSON（错误页 / HTML）：按网络故障处理，
+            # 让重试与换源接手，而不是把 TypeError 抛给界面。
+            it.status = "error"
+            it.error = "BadReleaseJSON"
+            it.detail = "发布信息格式异常（镜像返回了非预期内容）"
+            return it
+        # JSON 来自镜像/代理时字段可能是 null 或数字：全部经字符串兜底，
+        # 避免 tag[:10] / body.strip() / int(size) 在坏数据上抛异常打断整轮检查。
+        tag = str(latest.get("tag_name") or "")
         assets = latest.get("assets") or []
+        if not isinstance(assets, list):
+            assets = []
         pattern = it.asset_regex or (it.version_spec or {}).get("asset_regex", "")
         picked = it.asset_pick or ""
         asset = pick_asset(assets, pattern, picked)
         cands = asset_candidates(assets)
-        it.asset_options = [{"name": a.get("name", ""),
-                             "size": int(a.get("size") or 0),
-                             "url": a.get("browser_download_url", "")}
+        it.asset_options = [{"name": asset_name(a),
+                             "size": asset_size(a),
+                             "url": str(a.get("browser_download_url") or "")}
                             for a in cands] if len(cands) > 1 else []
         # 没指定筛选也没选过、而同一个 release 里有多份安装包 → 让用户自己挑，
         # 否则「取体积最大」很容易把 -debug/-full 之类下错
         need_choose = bool(it.asset_options) and not pattern and not picked
         it.remote = tag
-        it.published = (latest.get("published_at") or "")[:10]
-        it.notes_url = latest.get("html_url", "")
-        it.notes = (latest.get("body") or "").strip()
+        it.published = str(latest.get("published_at") or "")[:10]
+        it.notes_url = str(latest.get("html_url") or "")
+        it.notes = str(latest.get("body") or "").strip()
         if asset:
-            it.asset = asset.get("name", "")
-            it.asset_size = int(asset.get("size") or 0)
+            it.asset = asset_name(asset)
+            it.asset_size = asset_size(asset)
             it.asset_digest = str(asset.get("digest") or "").strip() or ""
-            it.download_url = asset.get("browser_download_url", "")
+            it.download_url = str(asset.get("browser_download_url") or "")
         # 手动标记是「用户声明的本地版本」。本程序更新成功后会把新版本写进
         # records.versions，但旧标记仍留在 config 里；若继续优先用标记，重启后
         # 刚装好的新版又会被判成「待更新」。所以记录版本比标记新时认定标记已过期：
@@ -3173,6 +3193,24 @@ def _host_is_x64() -> bool:
         return True
 
 
+def asset_name(a) -> str:
+    """release asset 名字：镜像/代理偶发返回 name=null 或数字，一律当空名丢弃。"""
+    if not isinstance(a, dict):
+        return ""
+    v = a.get("name", "")
+    return v if isinstance(v, str) else ""
+
+
+def asset_size(a) -> int:
+    """release asset 体积：坏字段（字符串/list/None）当 0，不让 int() 抛异常打断检查。"""
+    if not isinstance(a, dict):
+        return 0
+    try:
+        return max(0, int(a.get("size") or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def asset_candidates(assets) -> list:
     """自动规则下的候选安装包：只认 zip/7z，排除源码/校验/符号包。
 
@@ -3180,23 +3218,25 @@ def asset_candidates(assets) -> list:
     那个**。多个候选（例如同一个 release 同时有 -full / -slim / -debug）时由界面
     弹窗让用户挑，避免「取体积最大」猜错。
     """
-    arcs = [a for a in (assets or [])
-            if _ARC_RE.search(a.get("name", ""))
-            and not _SKIP_ASSET_RE.search(a.get("name", ""))]
+    # 先滤掉非 dict 项：镜像偶尔返回 [null] / 字符串元素，裸 .get() 会抛 AttributeError。
+    clean = [a for a in (assets or []) if isinstance(a, dict)]
+    arcs = [a for a in clean
+            if _ARC_RE.search(asset_name(a))
+            and not _SKIP_ASSET_RE.search(asset_name(a))]
     if not arcs:
         return []
-    win = [a for a in arcs if _WIN_ASSET_RE.search(a.get("name", ""))]
+    win = [a for a in arcs if _WIN_ASSET_RE.search(asset_name(a))]
     pool = win or arcs
     # 先按架构收窄：同一 release 同时发 -win-arm64 / -win-x64 / -win-x86 时，
     # 只按体积会挑到 arm64 包（往往最大），装完 exe 直接起不来。
     if _host_is_x64():
-        no_arm = [a for a in pool if not _ARM_RE.search(a.get("name", ""))]
+        no_arm = [a for a in pool if not _ARM_RE.search(asset_name(a))]
         if no_arm:
             pool = no_arm
-        named64 = [a for a in pool if _X64_RE.search(a.get("name", ""))]
+        named64 = [a for a in pool if _X64_RE.search(asset_name(a))]
         if named64:
             pool = named64
-    return sorted(pool, key=lambda a: -int(a.get("size") or 0))
+    return sorted(pool, key=lambda a: -asset_size(a))
 
 
 def _picked_pattern(name: str) -> str:
@@ -3222,27 +3262,28 @@ def pick_asset(assets, pattern: str = "", picked: str = ""):
       ``_picked_pattern`` 生成的模糊正则再试一次，选中记录不会因升级失效。
     * 两者都没给：Windows 包中体积最大的那个。
     """
-    if not assets:
+    clean = [a for a in (assets or []) if isinstance(a, dict)]
+    if not clean:
         return None
     if pattern:
         try:
             rx = re.compile(pattern, re.I)
         except re.error:
             return None
-        hit = [a for a in assets if rx.search(a.get("name", ""))]
+        hit = [a for a in clean if rx.search(asset_name(a))]
         if not hit:
             return None
-        return max(hit, key=lambda a: int(a.get("size") or 0))
+        return max(hit, key=asset_size)
     if picked:
-        hit = [a for a in assets if a.get("name") == picked]
+        hit = [a for a in clean if asset_name(a) == picked]
         if not hit:
             rx = _picked_pattern(picked)
             try:
-                hit = [a for a in assets if rx and re.search(rx, a.get("name", ""), re.I)]
+                hit = [a for a in clean if rx and re.search(rx, asset_name(a), re.I)]
             except re.error:
                 hit = []
         if hit:
-            return max(hit, key=lambda a: int(a.get("size") or 0))
+            return max(hit, key=asset_size)
     cs = asset_candidates(assets)
     return cs[0] if cs else None
 
