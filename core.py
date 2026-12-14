@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.35"
+APP_VERSION = "1.6.36"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -931,6 +931,7 @@ def load_config() -> dict:
 # 共用一个临时文件名时，两边会互相截断，甚至把半截 JSON 换成正式文件——
 # 下次启动解析失败就静默回落到默认配置，用户的检查目录/镜像/钉钉配置全丢。
 _CFG_LOCK = threading.RLock()
+_RECORDS_LOCK = threading.RLock()
 _CFG_LOADED_MTIME_NS = 0        # 兼容旧引用
 _CFG_LOADED_MTIMES: dict = {}   # 两份文件读入时的 mtime
 _CFG_LAST_WRITE_NS = 0
@@ -1229,6 +1230,22 @@ def probe_mirrors(mirrors, wait: float | None = None, workers: int = 0,
 
 
 
+_LOCAL_PROXY_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def is_local_proxy(proxy: str | None) -> bool:
+    """Token 只允许交给本机代理：第三方代理上的 HTTPS 可能是 MITM。"""
+    p = str(proxy or "").strip()
+    if not p:
+        return True
+    try:
+        raw = p if "://" in p else "http://" + p
+        host = (urllib.parse.urlsplit(raw).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in _LOCAL_PROXY_HOSTS
+
+
 def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
               deadline: float = 0, err_out: list | None = None, token: str = ""):
     """请求 JSON：代理 → 最快镜像 → 直连 → 其余镜像，带总时限。
@@ -1237,27 +1254,27 @@ def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
     而且完全没有用上测速结果。现在 mirrors 已由 Engine.mirrors() 把 chosen
     排到首位，并对整条回退链加一个总 deadline。
 
-    token（GitHub PAT）只在请求官方 URL 本体时附带（直连与本地代理转发）；
-    第三方镜像 / 加速节点一律不发，避免凭证经他人服务器中转被收集。
+    token（GitHub PAT）只在请求官方 URL 本体、且没有第三方代理经手时附带。
+    第三方镜像 / 加速节点、非本机代理一律不发，避免凭证经他人服务器中转被收集。
     """
     ms = [m for m in (mirrors or []) if m]
     preferred = ms[0] if ms else None
     token = (token or "").strip()
-    # (proxy, url, 是否官方直连)
+    # (proxy, url, 是否官方源, 是否允许携带 Token)
     cands = []
     if proxy:
-        cands.append((proxy, url, False))
+        cands.append((proxy, url, False, is_local_proxy(proxy)))
     if preferred:
-        cands.append((None, preferred.rstrip("/") + "/" + url, False))
-    cands.append((None, url, True))          # 官方直连
+        cands.append((None, preferred.rstrip("/") + "/" + url, False, False))
+    cands.append((None, url, True, True))    # 官方直连
     for m in (ms[1:] if preferred else []):
-        cands.append((None, m.rstrip("/") + "/" + url, False))
-    for px, u, official in cands:
+        cands.append((None, m.rstrip("/") + "/" + url, False, False))
+    for px, u, official, token_ok in cands:
         if deadline and time.time() > deadline:
             return None
         for _ in range(max(1, retries)):
             hdr = {"Accept": "application/vnd.github+json"}
-            if token and u == url:           # 官方 URL 本体（含本地代理转发），镜像除外
+            if token and token_ok and u == url:
                 hdr["Authorization"] = f"Bearer {token}"
             try:
                 with http_get(u, proxy=px, timeout=10, headers=hdr) as r:
@@ -1749,16 +1766,18 @@ class Engine:
         return out
 
     def save_records(self, update_last_scan: bool = True) -> None:
-        # 原子写：先写临时文件再替换，避免崩溃/磁盘满留下空文件或混合 JSON
-        if update_last_scan:
-            self.records["last_scan"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        os.makedirs(config_dir(), exist_ok=True)
-        tmp = self.records_path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.records, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.records_path)
+        # 原子写：先写临时文件再替换，避免崩溃/磁盘满留下空文件或混合 JSON。
+        # 更新线程写版本、界面线程写快照，固定 .tmp 名会互相截断 → 加锁 + pid 命名。
+        with _RECORDS_LOCK:
+            if update_last_scan:
+                self.records["last_scan"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            os.makedirs(config_dir(), exist_ok=True)
+            tmp = "%s.%d.tmp" % (self.records_path, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.records, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.records_path)
 
     # ---------- 每日流程 ----------
     def daily_pending(self) -> bool:
@@ -2605,6 +2624,11 @@ class Engine:
             except Exception as e:
                 if not is_locked_error(e) or not wait_end:
                     raise
+                # 目标目录只读 / ACL 拒绝是永久错误，等满 5 分钟也不会变好；
+                # 直接说清楚，别让用户对着「文件被占用」白等。
+                if is_permission_error(e) and not target_writable(it.path):
+                    raise RuntimeError(
+                        f"目标目录不可写（权限不足或只读），无法安装：{it.path}") from e
                 why = short(str(e), 48)
                 left = max(0, int(min(wait_end, deadline or wait_end) - time.time()))
                 pr(0.8, f"文件被占用，{self.LOCK_RETRY_INTERVAL:g} 秒后重试"
@@ -3419,6 +3443,37 @@ def is_locked_error(exc: BaseException) -> bool:
         "permission denied", "拒绝访问", "access is denied",
         "winerror 32", "winerror 33", "winerror 5", "errno 13",
     ))
+
+
+def is_permission_error(exc: BaseException) -> bool:
+    """区分「文件正被占用」（等一会儿就好）与「根本没有写权限」（等多久都没用）。"""
+    if isinstance(exc, FileLockedError):
+        return False
+    if getattr(exc, "winerror", None) == 5:
+        return True
+    s = str(exc).lower()
+    return any(k in s for k in ("permission denied", "access is denied",
+                                "errno 13", "拒绝访问", "权限不足"))
+
+
+def target_writable(path: str) -> bool:
+    """用一次真实写入探测目标目录是否可写（os.access 在 Windows 上不可靠）。"""
+    d = str(path or "")
+    if not d or not os.path.isdir(d):
+        return False
+    probe = os.path.join(d, ".au-write-%s-%s.tmp" % (os.getpid(), os.urandom(4).hex()))
+    try:
+        with open(probe, "wb") as f:
+            f.write(b"")
+        os.remove(probe)
+        return True
+    except Exception:
+        try:
+            if os.path.exists(probe):
+                os.remove(probe)
+        except Exception:
+            pass
+        return False
 
 
 def preserve_keywords(preserve) -> list[str]:

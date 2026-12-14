@@ -79,7 +79,7 @@ app.py  ──>  pages.py  ──>  widgets.py ──> theme.py / backdrop.py
 | `roots[]` | `path` · `exclude[]`（只写文件夹名）· `depth` · `enabled` |
 | `preserve` / `preserve_map` | 全局保留关键词；程序名(小写) → `{"custom": true, "list": [...]}`。v1.6.10 起是「名字含关键词」模糊匹配；`config.version` 升到 4（删 data/logs/3rdparty、加 settings）、5（删 configs、saves 改 save）、6（settings 改成词根 setting）各做一次一次性替换，只换默认值、用户自定义原样保留；v6 之后自己填的 `settings` 不再被改写 |
 | `proxy_ports` / `proxy` | 探测端口表；`mode` = auto / manual / off，`url`（**仅 `http://`**） |
-| `github_token` | GitHub PAT（默认空 = 匿名，60 次/小时）。随 v1.6.29 加入：`http_json()` 只在请求官方 `api.github.com` 本体（直连 / 本地代理转发）时附带 `Authorization: Bearer`，**镜像与社区节点一律不发**，防止凭证经第三方中转泄漏 |
+| `github_token` | GitHub PAT（默认空 = 匿名，60 次/小时）。随 v1.6.29 加入：`http_json()` 只在请求官方 `api.github.com` 本体、且无代理或代理是本机（v1.6.36 收紧）时附带 `Authorization: Bearer`；镜像、社区节点、非本机代理一律不发，防止凭证经第三方中转泄漏 |
 | `manual_versions` | 程序名(小写) → 手动标记的本地版本。**更新成功后必须清除**，否则会压住 `records.versions` 里的新版本（见第 8 节） |
 | `mirrors` | `enabled` · `list`（用户可编辑）· `seeded` · `daily_check` · `chosen` · `ranking`([[毫秒, url]]，`-1` = 未响应) · `ranking_sig`（候选 md5）· `auto_nodes` · `nodes_url` · `nodes` · `nodes_fetched` · `nodes_attempt` · `nodes_error` · `probe_before` · `daily` |
 | `update` | `timeout_min`(10) · `install_mode`(clean/overwrite/wipe/incremental，默认 clean) · `retry_on_locked` · `retry_wait_min` · `scan_workers`（同时检查数，默认 3、夹到 1–6） |
@@ -324,9 +324,11 @@ python app.py --tray          # 后台静默启动（开机自启用这个）
   `url.{mirror}https://github.com/` 整串拼接会产出 `gh.xxx.comhttps://github.com/...` 坏 URL。
   现在 `all_mirror_candidates` 源头统一 `normalize_mirror`（补 scheme / 尾斜杠 / 去重），
   `_git_fetch` 拼接点再兜底一次。
-- **GitHub Token（v1.6.29）**：配置顶层 `github_token`。`http_json(..., token="")` 只在
-  `u == url`（官方 URL 本体：直连 + 本地代理转发）时附带 `Authorization: Bearer`，
-  镜像候选（`m.rstrip("/")+"/"+url`）**一律不带**，防凭证经第三方中转。`_scan_release`
+- **GitHub Token（v1.6.29，v1.6.36 收紧代理）**：配置顶层 `github_token`。
+  `http_json(..., token="")` 只在 `u == url`（官方 URL 本体）且 `is_local_proxy(proxy)`
+  为真（无代理 / localhost / 127.0.0.1 / ::1）时附带 `Authorization: Bearer`；
+  镜像候选（`m.rstrip("/")+"/"+url`）与非本机代理**一律不带**，防凭证经第三方中转。
+  `_scan_release`
   从 `cfg["github_token"]` 读活值 → 改设置后下一轮扫描即生效，不用重启。
   设置页输入框走 `SecretEdit`（密码模式 + 显示切换），`_commit_token` 供 `flush_edits` 兜底。
 - **`/releases/latest` 404 回退（v1.6.30）**：GitHub 对「没有任何正式版」的仓库返回 404
