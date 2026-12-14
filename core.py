@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.36"
+APP_VERSION = "1.6.37"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -1107,15 +1107,118 @@ def mask_url(url: str | None) -> str:
     return f"{p.scheme}://{cred}{host}" if p.scheme else f"{cred}{host}"
 
 
-def http_get(url: str, proxy: str | None = None, timeout: int = 25, headers: dict | None = None):
+def http_get(url: str, proxy: str | None = None, timeout: int = 25, headers: dict | None = None,
+             direct: bool = False):
+    """发起 GET。direct=True 时强制忽略系统代理环境变量，走真实直连。
+
+    urllib 的 build_opener() 默认会读 http_proxy/https_proxy 环境变量：
+    携带 GitHub Token 的请求如果「官方直连」候选被系统级第三方代理接管，Token 就
+    会经过他人服务器；因此带凭证的请求必须能强制关掉环境代理。
+    """
     handlers = []
-    if proxy:
+    if direct:
+        handlers.append(urllib.request.ProxyHandler({}))
+    elif proxy:
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     opener = urllib.request.build_opener(*handlers)
     hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AutomateUpdater"}
     if headers:
         hdr.update(headers)
     return opener.open(urllib.request.Request(url, headers=hdr), timeout=timeout)
+
+
+def cfg_proxy(cfg: dict) -> str | None:
+    """从配置解析代理地址（与 Engine.resolve_proxy 同规则），供检测线程共用。"""
+    pc = (cfg or {}).get("proxy") or {}
+    if not isinstance(pc, dict):
+        pc = {}
+    mode = pc.get("mode", "auto")
+    if mode == "off":
+        return None
+    if mode == "manual":
+        url = str(pc.get("url") or "").strip()
+        if not url:
+            return None
+        return url if "://" in url else "http://" + url
+    return detect_proxy((cfg or {}).get("proxy_ports", []))
+
+
+def _system_proxy_url() -> str:
+    """读取系统级代理（环境变量），用于判断带 Token 的请求是否会被第三方代理截走。"""
+    try:
+        p = urllib.request.getproxies()
+        return str(p.get("https") or p.get("http") or "")
+    except Exception:
+        return ""
+
+
+def check_github_token(token: str, proxy: str | None = None, timeout: int = 12) -> dict:
+    """检测 GitHub Token 有效性，返回 ``{"state", "ok", "message", ...}``。
+
+    安全约束与 http_json 一致：Token 只发给 api.github.com 本体，且只允许直连或
+    本机代理；第三方代理、GitHub 镜像、加速节点一律不发，避免凭证经他人服务器
+    中转。检测走 ``/rate_limit`` 接口，它本身不消耗 API 限额。
+
+    state：valid / invalid / rate_limited / ignored / network / proxy_blocked / empty。
+    """
+    tok = (token or "").strip()
+    if not tok:
+        return {"state": "empty", "ok": False,
+                "message": "尚未填写 Token（当前为匿名访问，每小时 60 次）"}
+    if proxy and not is_local_proxy(proxy):
+        return {"state": "proxy_blocked", "ok": False,
+                "message": "当前使用第三方代理；出于安全考虑不会把 Token 经该代理发送，"
+                           "请改用本机代理或关闭代理后再检测"}
+    url = "https://api.github.com/rate_limit"
+    hdr = {"Accept": "application/vnd.github+json",
+           "X-GitHub-Api-Version": "2022-11-28",
+           "Authorization": f"Bearer {tok}"}
+    # 未显式指定代理时 urllib 会读系统代理；若那是第三方代理，强制直连，绝不让 Token 外发
+    sys_proxy = "" if proxy else _system_proxy_url()
+    direct = bool(sys_proxy) and not is_local_proxy(sys_proxy)
+    try:
+        with http_get(url, proxy=proxy or None, timeout=max(3, int(timeout)),
+                      headers=hdr, direct=direct) as r:
+            data = json.load(r)
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = str((json.load(e).get("message") or ""))[:140]
+        except Exception:
+            body = short(str(e), 100)
+        if e.code == 401:
+            return {"state": "invalid", "ok": False,
+                    "message": f"Token 无效或已过期（HTTP 401：{body}）"}
+        if e.code in (403, 429):
+            return {"state": "rate_limited", "ok": False,
+                    "message": f"请求被限流或权限不足（HTTP {e.code}：{body}）"}
+        return {"state": "network", "ok": False, "message": f"GitHub 返回 HTTP {e.code}：{body}"}
+    except Exception as e:
+        return {"state": "network", "ok": False,
+                "message": f"无法连接 GitHub 官方接口：{type(e).__name__}: {short(str(e), 100)}"}
+
+    res = ((data.get("resources") or {}).get("core") or {}) if isinstance(data, dict) else {}
+    try:
+        limit = int(res.get("limit") or 0)
+    except (TypeError, ValueError):
+        limit = 0
+    try:
+        remaining = int(res.get("remaining") or 0)
+    except (TypeError, ValueError):
+        remaining = 0
+    try:
+        reset_at = time.strftime("%H:%M:%S", time.localtime(float(res.get("reset") or 0)))
+    except (TypeError, ValueError, OSError, OverflowError):
+        reset_at = ""
+    if limit >= 1000:
+        extra = f"剩余 {remaining}/{limit} 次"
+        if reset_at:
+            extra += f"，{reset_at} 重置"
+        return {"state": "valid", "ok": True, "limit": limit, "remaining": remaining,
+                "message": f"Token 有效 · {extra}"}
+    # 代理剥掉 Authorization 头时会退回匿名限额；这比直接报错更需要让用户知道
+    return {"state": "ignored", "ok": False, "limit": limit, "remaining": remaining,
+            "message": "Token 未被 GitHub 识别（限额仍为匿名档）；请确认 Token 是否正确、是否经过会剥离请求头的代理"}
 
 
 def fetch_nodes_text(url: str, proxy: str | None = None, mirrors=None,
@@ -1269,15 +1372,23 @@ def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
     cands.append((None, url, True, True))    # 官方直连
     for m in (ms[1:] if preferred else []):
         cands.append((None, m.rstrip("/") + "/" + url, False, False))
+    # 带 Token 的官方直连若被系统级第三方代理接管，等于凭证经他人服务器中转。
+    # 这类候选强制 direct（忽略环境变量），宁可这条失败走镜像，也不外发 Token。
+    token_direct = False
+    if token and not proxy:
+        sp = _system_proxy_url()
+        token_direct = bool(sp) and not is_local_proxy(sp)
     for px, u, official, token_ok in cands:
         if deadline and time.time() > deadline:
             return None
         for _ in range(max(1, retries)):
             hdr = {"Accept": "application/vnd.github+json"}
-            if token and token_ok and u == url:
+            carries_token = bool(token and token_ok and u == url)
+            if carries_token:
                 hdr["Authorization"] = f"Bearer {token}"
             try:
-                with http_get(u, proxy=px, timeout=10, headers=hdr) as r:
+                with http_get(u, proxy=px, timeout=10, headers=hdr,
+                              direct=bool(carries_token and not px and token_direct)) as r:
                     return json.load(r)
             except urllib.error.HTTPError as e:
                 # 只有官方源的 404 才算「资源不存在」；镜像/代理 404 说明它不支持该路径，

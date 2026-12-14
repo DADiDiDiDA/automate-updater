@@ -1255,17 +1255,19 @@ class MainWindow(QWidget):
         try:
             # 撤销不可取消，必须等它真正结束；其余线程请求取消后等待，超时也不静默放行
             for name in ("scan_worker", "update_worker",
-                         "_probe_worker", "_undo_worker"):
+                         "_probe_worker", "_undo_worker", "_nodes_worker"):
                 w = getattr(self, name, None)
                 if w is not None and hasattr(w, "isRunning") and w.isRunning():
                     if not w.wait(8000):
                         # 仍在线程里写文件就退出会留下半残目录；继续延长等待
                         w.wait(30000)
-            # 设置页的钉钉测试线程也纳入统一等待
+            # 设置页的钉钉测试、Token 检测线程也纳入统一等待：
+            # 它们在网络请求中退出会触发 QThread 销毁警告
             ps = getattr(self, "page_settings", None)
-            dw = getattr(ps, "_ding_test_worker", None) if ps is not None else None
-            if dw is not None and hasattr(dw, "isRunning") and dw.isRunning():
-                dw.wait(12000)
+            for name in ("_ding_test_worker", "_token_check_worker"):
+                w = getattr(ps, name, None) if ps is not None else None
+                if w is not None and hasattr(w, "isRunning") and w.isRunning():
+                    w.wait(12000)
         finally:
             # 保存失败不能阻断退出（否则下次退出因 _shutting_down 直接 return，再也退不掉）
             try:

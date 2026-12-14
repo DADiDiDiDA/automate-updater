@@ -79,7 +79,7 @@ app.py  ──>  pages.py  ──>  widgets.py ──> theme.py / backdrop.py
 | `roots[]` | `path` · `exclude[]`（只写文件夹名）· `depth` · `enabled` |
 | `preserve` / `preserve_map` | 全局保留关键词；程序名(小写) → `{"custom": true, "list": [...]}`。v1.6.10 起是「名字含关键词」模糊匹配；`config.version` 升到 4（删 data/logs/3rdparty、加 settings）、5（删 configs、saves 改 save）、6（settings 改成词根 setting）各做一次一次性替换，只换默认值、用户自定义原样保留；v6 之后自己填的 `settings` 不再被改写 |
 | `proxy_ports` / `proxy` | 探测端口表；`mode` = auto / manual / off，`url`（**仅 `http://`**） |
-| `github_token` | GitHub PAT（默认空 = 匿名，60 次/小时）。随 v1.6.29 加入：`http_json()` 只在请求官方 `api.github.com` 本体、且无代理或代理是本机（v1.6.36 收紧）时附带 `Authorization: Bearer`；镜像、社区节点、非本机代理一律不发，防止凭证经第三方中转泄漏 |
+| `github_token` | GitHub PAT（默认空 = 匿名，60 次/小时）。随 v1.6.29 加入：`http_json()` 只在请求官方 `api.github.com` 本体、且无代理或代理是本机（v1.6.36 收紧）时附带 `Authorization: Bearer`；镜像、社区节点、非本机代理一律不发，防止凭证经第三方中转泄漏。v1.6.37：设置页可点「检测有效性」验证；系统环境变量代理也会被强制绕开 |
 | `manual_versions` | 程序名(小写) → 手动标记的本地版本。**更新成功后必须清除**，否则会压住 `records.versions` 里的新版本（见第 8 节） |
 | `mirrors` | `enabled` · `list`（用户可编辑）· `seeded` · `daily_check` · `chosen` · `ranking`([[毫秒, url]]，`-1` = 未响应) · `ranking_sig`（候选 md5）· `auto_nodes` · `nodes_url` · `nodes` · `nodes_fetched` · `nodes_attempt` · `nodes_error` · `probe_before` · `daily` |
 | `update` | `timeout_min`(10) · `install_mode`(clean/overwrite/wipe/incremental，默认 clean) · `retry_on_locked` · `retry_wait_min` · `scan_workers`（同时检查数，默认 3、夹到 1–6） |
@@ -331,6 +331,18 @@ python app.py --tray          # 后台静默启动（开机自启用这个）
   `_scan_release`
   从 `cfg["github_token"]` 读活值 → 改设置后下一轮扫描即生效，不用重启。
   设置页输入框走 `SecretEdit`（密码模式 + 显示切换），`_commit_token` 供 `flush_edits` 兜底。
+- **Token 有效性检测（v1.6.37）**：设置页 Token 行有「检测有效性」按钮 → 发
+  `SettingsPage.token_check` → `_TokenCheckWorker`（QThread）→ `core.check_github_token(token, proxy)`。
+  请求 `https://api.github.com/rate_limit`（**不消耗限额**），按 `resources.core.limit`
+  是否 ≥1000 判定有效；401→无效、403/429→限流、限额仍是匿名档→`ignored`（多半被代理
+  剥掉 Authorization 头）、第三方代理→`proxy_blocked`（不发请求）、网络异常→`network`。
+  结果 dict `{"state","ok","message",...}` 回传 `_on_token_checked`，用 `tint()` 着色并
+  同步 `_fg_key`（否则 `refresh_theme` 通用兜底会把结果色刷回旧键）。
+  `cfg_proxy(cfg)` 是模块级代理解析，与 `Engine.resolve_proxy` 同规则，供检测线程复用。
+  `http_get(..., direct=True)` 塞空 `ProxyHandler({})`，彻底忽略系统环境变量代理——
+  `check_github_token` 与 `http_json` 的带 Token 官方直连候选都用它，防凭证经系统级
+  第三方代理外发。`_shutdown` 统一等待补进 `_nodes_worker` / `_ding_test_worker` /
+  `_token_check_worker`，避免网络请求中退出触发 QThread 销毁警告。
 - **`/releases/latest` 404 回退（v1.6.30）**：GitHub 对「没有任何正式版」的仓库返回 404
   （全是 prerelease 的 bot 发布流，如 MaaPetit）。`http_json` 把官方 404 记进 `err_out`
   （`"HTTP 404"`），`_scan_release` 据此回退 `releases?per_page=20`：先找

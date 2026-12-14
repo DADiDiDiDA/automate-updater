@@ -62,6 +62,28 @@ import autostart
 import core
 
 
+class _TokenCheckWorker(QThread):
+    """后台检测 GitHub Token，避免网络等待卡住界面。"""
+
+    done = Signal(dict)
+
+    def __init__(self, cfg: dict):
+        super().__init__()
+        self.cfg = cfg
+
+    def run(self):
+        try:
+            token = str((self.cfg or {}).get("github_token") or "").strip()
+            proxy = core.cfg_proxy(self.cfg)
+            res = core.check_github_token(token, proxy)
+            if not isinstance(res, dict):
+                res = {"state": "network", "ok": False, "message": "检测结果格式异常"}
+        except Exception as e:
+            res = {"state": "network", "ok": False,
+                   "message": f"检测失败：{type(e).__name__}: {str(e)[:100]}"}
+        self.done.emit(res)
+
+
 def _label(text: str, size: int = 13, color_key: str = "text", bold: bool = False,
            wrap: bool = False) -> QLabel:
     p = THEME.p
@@ -1924,12 +1946,26 @@ class SettingsPage(QWidget):
         self.token_edit = SecretEdit(str(self.cfg.get("github_token") or ""),
                                      "ghp_… / github_pat_…（留空 = 匿名访问）", 330)
         self.token_edit.editingFinished.connect(self._save_token)
+        token_box = QWidget()
+        flat(token_box)
+        tbl = QHBoxLayout(token_box)
+        tbl.setContentsMargins(0, 0, 0, 0)
+        tbl.setSpacing(8)
+        tbl.addWidget(self.token_edit, 1)
+        self.token_check_btn = QPushButton("检测有效性")
+        self.token_check_btn.setObjectName("soft")
+        self.token_check_btn.setCursor(Qt.PointingHandCursor)
+        self.token_check_btn.setFixedHeight(30)
+        self.token_check_btn.setToolTip("向 GitHub 官方接口验证 Token 是否有效、剩余限额多少；不会消耗限额")
+        self.token_check_btn.clicked.connect(self._check_token)
+        tbl.addWidget(self.token_check_btn, 0, Qt.AlignVCenter)
+        self.token_result_lbl = _label("填写后可点「检测有效性」确认 Token 是否生效", 11, "text_muted", wrap=True)
         self.token_row = self._row(
             lay, "key", "GitHub Token",
             "检查更新走 GitHub API，匿名每小时只有 60 次，程序多了容易碰到 403/429；"
             "在 github.com/settings/tokens 生成一个 Token 填进来（无需勾选任何权限），"
             "限额提到 5000 次/小时。Token 只发送给 GitHub 官方接口，不会经过第三方镜像",
-            self.token_edit)
+            token_box, self.token_result_lbl)
 
         # 社区节点：每天自动同步一次，和手动列表一起参与测速；「查看…」看全部节点明细
         nbox = QWidget()
@@ -2054,6 +2090,34 @@ class SettingsPage(QWidget):
         """GitHub Token 失焦提交：写 cfg 并落盘，下一轮扫描立即生效（Engine 读活配置）。"""
         self._commit_token()
         self.config_changed.emit()
+
+    def _check_token(self) -> None:
+        """检测 Token 有效性：先提交输入框（可能还没失焦），后台请求官方接口。"""
+        self._commit_token()
+        w = getattr(self, "_token_check_worker", None)
+        # 先判断再改文字：重复点击时本轮 done 不会再发，标签会永久卡在「检测中」
+        if w is not None and w.isRunning():
+            self.token_result_lbl.setText("正在检测，请稍候…")
+            return
+        self.token_check_btn.setEnabled(False)
+        self.token_result_lbl.setText("正在连接 GitHub 官方接口检测…")
+        w = _TokenCheckWorker(self.cfg)
+        w.done.connect(self._on_token_checked)
+        self._token_check_worker = w
+        w.start()
+
+    def _on_token_checked(self, res: dict) -> None:
+        res = res if isinstance(res, dict) else {}
+        state = str(res.get("state") or "")
+        msg = str(res.get("message") or "")
+        self.token_check_btn.setEnabled(True)
+        p = THEME.p
+        fg_key = "success" if state == "valid" else "danger" if state in (
+            "invalid", "rate_limited", "ignored", "proxy_blocked") else "warning"
+        # 同步 _fg_key：refresh_theme 的通用兜底按此键重刷，否则切主题后结果色会被旧键覆盖
+        self.token_result_lbl.setProperty("_fg_key", fg_key)
+        tint(self.token_result_lbl, getattr(p, fg_key, p.text))
+        self.token_result_lbl.setText(msg or "检测完成")
 
     def flush_edits(self) -> None:
         """退出前提交还没失焦的文本框（webhook / 密钥 / 代理地址 / 探测端口 / Token）。
