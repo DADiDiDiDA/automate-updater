@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.37"
+APP_VERSION = "1.6.38"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -126,6 +126,8 @@ DEFAULT_PROXY_PORTS = [7890, 7891, 1080, 10809, 10808, 8080, 2080, 33210, 7897, 
 # 社区维护的 GitHub 加速节点列表（hubporg/ghproxy-next），每天自动同步一次
 NODES_URL = ("https://raw.githubusercontent.com/hubporg/ghproxy-next/"
              "main/components/nodes.ts")
+# 设置页「生成 Token」一键跳转的 GitHub 页面
+TOKEN_CREATE_URL = "https://github.com/settings/tokens"
 # 下载策略：不看速度，只看「有没有数据进来」。连续 STALL_TIMEOUT 秒一个字节都没有，
 # 就认为这条连接已经死了，关掉并从 .part 断点续传；同一条线路先自己重试，
 # 连续 DOWNLOAD_ATTEMPTS 次都续不上才换下一个加速地址。
@@ -1350,7 +1352,8 @@ def is_local_proxy(proxy: str | None) -> bool:
 
 
 def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
-              deadline: float = 0, err_out: list | None = None, token: str = ""):
+              deadline: float = 0, err_out: list | None = None, token: str = "",
+              validate=None):
     """请求 JSON：代理 → 最快镜像 → 直连 → 其余镜像，带总时限。
 
     以前是「直连 + 12 个镜像 × 20s × 2 次重试」串行回退，最坏要 8 分钟，
@@ -1359,6 +1362,11 @@ def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
 
     token（GitHub PAT）只在请求官方 URL 本体、且没有第三方代理经手时附带。
     第三方镜像 / 加速节点、非本机代理一律不发，避免凭证经他人服务器中转被收集。
+
+    validate(data) -> bool：可选的结构校验。有些加速镜像会把错误页/限流 JSON
+    以 HTTP 200 返回（如 ``{"message": "Not Found"}``），只看状态码会把它当成
+    有效结果，下游再把它当作「空列表」误报成「仓库不存在」。校验不通过就继续
+    换下一条候选线路。
     """
     ms = [m for m in (mirrors or []) if m]
     preferred = ms[0] if ms else None
@@ -1378,6 +1386,7 @@ def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
     if token and not proxy:
         sp = _system_proxy_url()
         token_direct = bool(sp) and not is_local_proxy(sp)
+    bad_shape = False
     for px, u, official, token_ok in cands:
         if deadline and time.time() > deadline:
             return None
@@ -1389,7 +1398,11 @@ def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
             try:
                 with http_get(u, proxy=px, timeout=10, headers=hdr,
                               direct=bool(carries_token and not px and token_direct)) as r:
-                    return json.load(r)
+                    data = json.load(r)
+                if validate is not None and not validate(data):
+                    bad_shape = True
+                    continue
+                return data
             except urllib.error.HTTPError as e:
                 # 只有官方源的 404 才算「资源不存在」；镜像/代理 404 说明它不支持该路径，
                 # 应继续回退到下一个候选，否则一个坏镜像会挡住官方直连
@@ -1398,12 +1411,14 @@ def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
                     if err_out is not None:
                         err_out.append("HTTP 404")
                     return None
-                # 403/429 通常是 GitHub API 匿名限流（每 IP 每小时 60 次），透出给调用方，
-                # 别再笼统写成「网络或限流」让用户猜
-                if e.code in (403, 429) and err_out is not None:
+                # 401/403/429 透出给调用方：401 = Token 无效；403/429 = 匿名限流或 Token 失效。
+                # 只统计官方源/代理（真实 GitHub 响应），镜像自身拒绝访问不应被误报成限流。
+                if (official or px is not None) and e.code in (401, 403, 429) and err_out is not None:
                     err_out.append(f"HTTP {e.code}")
             except Exception:
                 pass
+    if bad_shape and err_out is not None:
+        err_out.append("响应格式异常")
     return None
 
 
@@ -2406,23 +2421,43 @@ class Engine:
         token = str(self.cfg.get("github_token") or "").strip()
         latest = http_json(f"https://api.github.com/repos/{it.repo}/releases/latest", prox,
                            self.top_mirrors(6), deadline=time.time() + 45, err_out=errs,
-                           token=token)
+                           token=token,
+                           validate=lambda d: isinstance(d, dict)
+                           and bool(str(d.get("tag_name") or "").strip()))
         if not latest:
             if "HTTP 404" in errs:
                 # latest 接口对「全是预发布版」的仓库返回 404（MaaPetit 这类 bot 发布流），
                 # 回退到发布列表：正式版优先，没有正式版就取最新预发布，不再误报网络问题
+                rels_errs: list = []
                 rels = http_json(f"https://api.github.com/repos/{it.repo}/releases?per_page=20",
                                  prox, self.top_mirrors(6), deadline=time.time() + 45,
-                                 token=token)
+                                 err_out=rels_errs, token=token,
+                                 validate=lambda d: isinstance(d, list))
                 if rels is None:
                     it.status = "error"
-                    it.detail = f"查询 {it.repo} 失败（网络不可达或全部线路超时）"
+                    if "HTTP 404" in rels_errs:
+                        # GitHub 对「仓库不存在」与「无权访问的私有仓库」都返回 404：
+                        # 不能武断写成仓库不存在，把两种情况都讲清楚；Token 状态可用
+                        # 设置页「检测有效性」单独确认。
+                        if token:
+                            it.detail = (f"查询 {it.repo} 失败：仓库不存在，或当前 Token "
+                                         "无权访问该私有仓库（GitHub 返回 404）")
+                        else:
+                            it.detail = (f"查询 {it.repo} 失败：仓库不存在"
+                                         "（私有仓库需填写有权限的 Token）")
+                    elif "响应格式异常" in rels_errs:
+                        it.detail = "发布列表格式异常（镜像返回了非预期内容）"
+                    else:
+                        it.detail = f"查询 {it.repo} 失败（网络不可达或全部线路超时）"
                     return it
                 if not isinstance(rels, list):
                     rels = []
                 if not rels:
+                    # 能正常返回空数组说明仓库可访问，只是没有任何 Release；
+                    # 不要再笼统报成「仓库不存在」让用户以为自己填错仓库。
                     it.status = "error"
-                    it.detail = f"查询 {it.repo} 失败（仓库不存在或没有任何发布版本）"
+                    it.detail = (f"{it.repo} 没有任何 Release 发布"
+                                 "（可能只提供 Git 源码/标签，或尚未发版）")
                     return it
                 # 镜像偶发混入 null / 非对象元素：先滤掉，再挑正式版，
                 # 否则 r.get() 会抛 AttributeError 打断整轮检查。
@@ -2444,11 +2479,20 @@ class Engine:
                 if latest.get("prerelease"):
                     premark = "　· 预发布版"
             elif errs:
-                if token:
-                    why = "HTTP 403/429 = GitHub API 限流或 Token 已失效，可在设置里换一个新 Token"
+                if "HTTP 401" in errs:
+                    why = ("Token 无效或已过期（HTTP 401），可在设置里点「检测有效性」"
+                           "确认并更换 Token")
+                elif any(x in errs for x in ("HTTP 403", "HTTP 429")):
+                    if token:
+                        why = "HTTP 403/429 = GitHub API 限流或 Token 已失效，可在设置里换一个新 Token"
+                    else:
+                        why = "HTTP 403/429 = GitHub API 匿名限流（每 IP 每小时 60 次）；" \
+                              "可在设置里填 GitHub Token 提到 5000 次/小时"
+                elif "响应格式异常" in errs:
+                    why = "镜像返回的不是 GitHub 发布数据（响应格式异常），" \
+                          "可稍后重试或在设置里换镜像/关闭镜像"
                 else:
-                    why = "HTTP 403/429 = GitHub API 匿名限流（每 IP 每小时 60 次）；" \
-                          "可在设置里填 GitHub Token 提到 5000 次/小时"
+                    why = "网络不可达或全部线路超时"
                 it.status = "error"
                 it.detail = f"查询 {it.repo} 失败（{why}）"
                 return it
