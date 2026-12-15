@@ -20,6 +20,7 @@ import errno
 import glob
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import platform
@@ -41,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.38"
+APP_VERSION = "1.6.39"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -128,6 +129,10 @@ NODES_URL = ("https://raw.githubusercontent.com/hubporg/ghproxy-next/"
              "main/components/nodes.ts")
 # 设置页「生成 Token」一键跳转的 GitHub 页面
 TOKEN_CREATE_URL = "https://github.com/settings/tokens"
+# api.github.com 的官方备用 IP：有些网络只阻断 api.github.com 默认解析到的 IP
+# （例如 20.205.243.168），但 GitHub 自己的美国边缘节点仍能正常提供 API 且证书有效。
+# 仅当正常直连失败时才逐个尝试；连接仍用 SNI=api.github.com 并按主机名校验证书。
+GITHUB_API_FALLBACK_IPS = ("140.82.112.6", "140.82.113.6", "140.82.114.6", "140.82.116.6")
 # 下载策略：不看速度，只看「有没有数据进来」。连续 STALL_TIMEOUT 秒一个字节都没有，
 # 就认为这条连接已经死了，关掉并从 .part 断点续传；同一条线路先自己重试，
 # 连续 DOWNLOAD_ATTEMPTS 次都续不上才换下一个加速地址。
@@ -1129,6 +1134,135 @@ def http_get(url: str, proxy: str | None = None, timeout: int = 25, headers: dic
     return opener.open(urllib.request.Request(url, headers=hdr), timeout=timeout)
 
 
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """连到指定 IP，但 TLS 的 SNI 与证书主机名仍用 URL 主机名。"""
+
+    def __init__(self, host, *, pin_ip: str = "", **kwargs):
+        super().__init__(host, **kwargs)
+        self._pin_ip = pin_ip
+
+    def connect(self):
+        if not self._pin_ip:
+            return super().connect()
+        last = None
+        for af, socktype, proto, _, sa in socket.getaddrinfo(
+                self._pin_ip, self.port or 443, 0, socket.SOCK_STREAM):
+            sock = socket.socket(af, socktype, proto)
+            if self.timeout is not None:
+                sock.settimeout(self.timeout)
+            try:
+                sock.connect(sa)
+            except OSError as e:
+                sock.close()
+                last = e
+                continue
+            try:
+                # server_hostname=self.host：SNI 仍是 api.github.com，证书按主机名校验，
+                # 不是「信任这个 IP」——中间人证书依然会校验失败。
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+            except Exception:
+                sock.close()
+                raise
+            return
+        if last is not None:
+            raise last
+        raise OSError("无法连接官方备用地址")
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pin_ip: str):
+        super().__init__()
+        self._pin_ip = pin_ip
+
+    def https_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _PinnedHTTPSConnection(host, pin_ip=self._pin_ip, **kw),
+            req, context=self._context)
+
+
+def _pinned_https_get(url: str, ip: str, timeout: int = 10, headers: dict | None = None):
+    """经指定官方 IP 直连（不带任何代理，也不读环境变量）。"""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                         _PinnedHTTPSHandler(ip))
+    hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AutomateUpdater"}
+    if headers:
+        hdr.update(headers)
+    return opener.open(urllib.request.Request(url, headers=hdr), timeout=timeout)
+
+
+def is_official_api_url(url: str) -> bool:
+    try:
+        u = urllib.parse.urlsplit(url)
+        return (u.scheme or "").lower() == "https" and (u.hostname or "").lower() == "api.github.com"
+    except Exception:
+        return False
+
+
+_OFFICIAL_IP_CACHE = {"ip": "", "at": 0.0}
+_OFFICIAL_IP_LOCK = threading.Lock()
+_OFFICIAL_IP_TTL = 600.0
+
+
+def _cached_official_ip() -> str:
+    with _OFFICIAL_IP_LOCK:
+        ip = str(_OFFICIAL_IP_CACHE.get("ip") or "")
+        at = float(_OFFICIAL_IP_CACHE.get("at") or 0.0)
+    return ip if ip and time.monotonic() - at < _OFFICIAL_IP_TTL else ""
+
+
+def _remember_official_ip(ip: str) -> None:
+    with _OFFICIAL_IP_LOCK:
+        _OFFICIAL_IP_CACHE["ip"] = ip
+        _OFFICIAL_IP_CACHE["at"] = time.monotonic() if ip else 0.0
+
+
+def http_get_official(url: str, proxy: str | None = None, timeout: int = 25,
+                      headers: dict | None = None, direct: bool = False):
+    """请求 GitHub 官方接口：正常请求失败时改用官方备用 IP 直连。
+
+    背景：部分地区网络会阻断 api.github.com 默认解析到的 IP（如 20.205.243.168），
+    但 github.com 与 GitHub 其它官方边缘 IP 仍可访问，浏览器能打开 GitHub 网页
+    不代表 API 的默认 IP 可连。仅用于 api.github.com；返回的仍是标准
+    HTTPResponse/HTTPError，401 等服务器真实响应原样抛出，不会当成网络错误吞掉。
+    直连成功后记住该官方 IP 10 分钟，避免后续每个 API 请求都先等默认 IP 超时。
+    """
+    official = is_official_api_url(url)
+    # 1) 已知可用官方 IP：优先复用，快速失败则作废并走常规顺序
+    cached = _cached_official_ip() if (official and not proxy) else ""
+    if cached:
+        try:
+            return _pinned_https_get(url, cached, timeout=timeout, headers=headers)
+        except urllib.error.HTTPError:
+            _remember_official_ip(cached)       # 连接正常，续期
+            raise
+        except Exception:
+            _remember_official_ip("")
+    # 2) 常规路径（显式代理 / 直连 / 环境代理）
+    try:
+        r = http_get(url, proxy=proxy, timeout=timeout, headers=headers, direct=direct)
+        if official:
+            _remember_official_ip("")
+        return r
+    except urllib.error.HTTPError:
+        raise                      # 服务器已响应（401/403/404…），不需要换 IP 重试
+    except Exception as first_err:
+        if not official:
+            raise
+        last = first_err
+        for ip in GITHUB_API_FALLBACK_IPS:
+            try:
+                r = _pinned_https_get(url, ip, timeout=timeout, headers=headers)
+                _remember_official_ip(ip)
+                return r
+            except urllib.error.HTTPError:
+                _remember_official_ip(ip)
+                raise
+            except Exception as e:
+                last = e
+                continue
+        raise last
+    
+
 def cfg_proxy(cfg: dict) -> str | None:
     """从配置解析代理地址（与 Engine.resolve_proxy 同规则），供检测线程共用。"""
     pc = (cfg or {}).get("proxy") or {}
@@ -1179,8 +1313,8 @@ def check_github_token(token: str, proxy: str | None = None, timeout: int = 12) 
     sys_proxy = "" if proxy else _system_proxy_url()
     direct = bool(sys_proxy) and not is_local_proxy(sys_proxy)
     try:
-        with http_get(url, proxy=proxy or None, timeout=max(3, int(timeout)),
-                      headers=hdr, direct=direct) as r:
+        with http_get_official(url, proxy=proxy or None, timeout=max(3, int(timeout)),
+                               headers=hdr, direct=direct) as r:
             data = json.load(r)
     except urllib.error.HTTPError as e:
         body = ""
@@ -1396,21 +1530,28 @@ def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
             if carries_token:
                 hdr["Authorization"] = f"Bearer {token}"
             try:
-                with http_get(u, proxy=px, timeout=10, headers=hdr,
-                              direct=bool(carries_token and not px and token_direct)) as r:
+                # 官方直连候选走 http_get_official：默认 DNS IP 被阻断时改连官方备用 IP
+                fn = http_get_official if official else http_get
+                with fn(u, proxy=px, timeout=10, headers=hdr,
+                        direct=bool(carries_token and not px and token_direct)) as r:
                     data = json.load(r)
                 if validate is not None and not validate(data):
                     bad_shape = True
                     continue
                 return data
             except urllib.error.HTTPError as e:
-                # 只有官方源的 404 才算「资源不存在」；镜像/代理 404 说明它不支持该路径，
-                # 应继续回退到下一个候选，否则一个坏镜像会挡住官方直连
+                # 官方源 404 = 「资源不存在/没有任何正式版」，记入 err_out 让调用方区分
                 if e.code == 404 and official:
-                    # 记入 err_out 让调用方区分「仓库不存在/没有正式版」与网络故障
                     if err_out is not None:
                         err_out.append("HTTP 404")
                     return None
+                # 镜像/代理 404：可能真是 latest 404（全是预发布版），也可能只是该镜像
+                # 不支持此路径。记 MIRROR404 继续试下一条，让调用方回退 /releases 列表；
+                # 不能直接当成「仓库不存在」。
+                if e.code == 404 and not official:
+                    if err_out is not None:
+                        err_out.append("MIRROR404")
+                    break                  # 换下一条候选，不必重试同一条 404 线路
                 # 401/403/429 透出给调用方：401 = Token 无效；403/429 = 匿名限流或 Token 失效。
                 # 只统计官方源/代理（真实 GitHub 响应），镜像自身拒绝访问不应被误报成限流。
                 if (official or px is not None) and e.code in (401, 403, 429) and err_out is not None:
@@ -2425,7 +2566,10 @@ class Engine:
                            validate=lambda d: isinstance(d, dict)
                            and bool(str(d.get("tag_name") or "").strip()))
         if not latest:
-            if "HTTP 404" in errs:
+            # latest 404 不一定是「官方直连」才拿得到：直连 api.github.com 不通时，
+            # 镜像返回的 404（MIRROR404）同样要触发 /releases 列表回退，否则
+            # 全是预发布版的仓库（MaaPetit 类）会被误判成「网络不可达」。
+            if "HTTP 404" in errs or "MIRROR404" in errs:
                 # latest 接口对「全是预发布版」的仓库返回 404（MaaPetit 这类 bot 发布流），
                 # 回退到发布列表：正式版优先，没有正式版就取最新预发布，不再误报网络问题
                 rels_errs: list = []
@@ -2445,6 +2589,10 @@ class Engine:
                         else:
                             it.detail = (f"查询 {it.repo} 失败：仓库不存在"
                                          "（私有仓库需填写有权限的 Token）")
+                    elif "MIRROR404" in rels_errs:
+                        it.detail = (f"查询 {it.repo} 失败：加速镜像返回 404，且无法直连"
+                                     " GitHub 官方接口（可能仓库不存在，或当前网络访问不了"
+                                     " api.github.com；可在设置里点「检测有效性」确认）")
                     elif "响应格式异常" in rels_errs:
                         it.detail = "发布列表格式异常（镜像返回了非预期内容）"
                     else:
@@ -2488,6 +2636,8 @@ class Engine:
                     else:
                         why = "HTTP 403/429 = GitHub API 匿名限流（每 IP 每小时 60 次）；" \
                               "可在设置里填 GitHub Token 提到 5000 次/小时"
+                elif "MIRROR404" in errs:
+                    why = "加速镜像返回 404，且无法直连 GitHub 官方接口（可能仓库不存在，或当前网络访问不了 api.github.com）"
                 elif "响应格式异常" in errs:
                     why = "镜像返回的不是 GitHub 发布数据（响应格式异常），" \
                           "可稍后重试或在设置里换镜像/关闭镜像"

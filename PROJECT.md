@@ -353,11 +353,25 @@ python app.py --tray          # 后台静默启动（开机自启用这个）
   `dict 且 tag_name 非空`、给回退列表传 `list`；回退单带 `rels_errs`：
   404 →「仓库不存在，或当前 Token 无权访问私有仓库」、空数组 →「没有任何 Release 发布」、
   畸形 →「响应格式异常」，不要笼统写成「找不到仓库」。
-- **`/releases/latest` 404 回退（v1.6.30）**：GitHub 对「没有任何正式版」的仓库返回 404
-  （全是 prerelease 的 bot 发布流，如 MaaPetit）。`http_json` 把官方 404 记进 `err_out`
-  （`"HTTP 404"`），`_scan_release` 据此回退 `releases?per_page=20`：先找
-  `not draft and not prerelease`，都没有才取最新非 draft 预发布并置 `premark = "　· 预发布版"`。
+- **v1.6.39 官方备用 IP 直连（浏览器能开 GitHub 但 api 连不上）**：
+  `http_get_official(url, proxy, timeout, headers, direct)`：先走常规 `http_get`；
+  HTTPError 原样抛出（401/403/404 是真实响应，不能换 IP 重试）；连接类异常且目标为
+  `https://api.github.com` 时，逐个尝试 `GITHUB_API_FALLBACK_IPS`
+  （140.82.112.6/113.6/114.6/116.6，GitHub 官方美国边缘 IP，实测可提供 API 且证书有效）。
+  实现：`_PinnedHTTPSConnection.connect()` 连到指定 IP，但 `wrap_socket(server_hostname=self.host)`
+  保持 SNI/证书主机名为 api.github.com；`_PinnedHTTPSHandler` + 空 `ProxyHandler({})` 不读环境代理。
+  成功 IP 记入 `_OFFICIAL_IP_CACHE`（TTL 600s），后续直接复用；缓存失败则作废回常规。
+  仅 `official` 候选（`http_json`）与 `check_github_token` 使用；镜像候选仍走普通 `http_get`。
+  **背景**：本机 `api.github.com` 默认解析 20.205.243.168 被阻断（TCP False），
+  `github.com` 20.205.243.166 可通、但返回 301 不能当 API；140.82.x 返回真实 API。
+- **`/releases/latest` 404 回退（v1.6.30，v1.6.39 补镜像 404）**：GitHub 对「没有任何正式版」的仓库返回 404
+  （全是 prerelease 的 bot 发布流，如 MaaPetit）。`http_json` 把官方/代理 404 记进 `err_out`
+  （`"HTTP 404"`）、镜像 404 记 `"MIRROR404"` 并 `break` 换下一条候选；
+  `_scan_release` 只要见到任一就回退 `releases?per_page=20`（直连 api 被阻断时全靠镜像），
+  先找 `not draft and not prerelease`，都没有才取最新非 draft 预发布并置 `premark = "　· 预发布版"`。
   **注意 `premark` 要拼进所有提前 return 的分支**（choose / unknown / update / latest）。
+  回退也失败时按「HTTP 404（确认仓库不存在/无权）」>「MIRROR404（镜像 404 且官方不可达）」
+  >「响应格式异常」>「网络不可达」区分文案。
 - **配置诊断日志**：`_cfg_diag()` 只写两种真丢信号——`LOST-ON-LOAD`（磁盘有 token、
   读进 cfg 为空）、`LOST-ON-SAVE`（cfg 有 token 但 delta 是 `__au_remove__` 墓碑）。
   平时零噪音，避免把 300 行的审计日志挤满。**`load_config` 里 disk 可能是坏 JSON 的
