@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.39"
+APP_VERSION = "1.6.40"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -1217,7 +1217,8 @@ def _remember_official_ip(ip: str) -> None:
 
 
 def http_get_official(url: str, proxy: str | None = None, timeout: int = 25,
-                      headers: dict | None = None, direct: bool = False):
+                      headers: dict | None = None, direct: bool = False,
+                      deadline: float = 0.0):
     """请求 GitHub 官方接口：正常请求失败时改用官方备用 IP 直连。
 
     背景：部分地区网络会阻断 api.github.com 默认解析到的 IP（如 20.205.243.168），
@@ -1225,42 +1226,68 @@ def http_get_official(url: str, proxy: str | None = None, timeout: int = 25,
     不代表 API 的默认 IP 可连。仅用于 api.github.com；返回的仍是标准
     HTTPResponse/HTTPError，401 等服务器真实响应原样抛出，不会当成网络错误吞掉。
     直连成功后记住该官方 IP 10 分钟，避免后续每个 API 请求都先等默认 IP 超时。
+    deadline（time.time() 绝对时刻，0=不限）：整条「默认地址 + 备用 IP」链的总时限，
+    避免网络极差时一次检测串行等 5 个超时把退出流程卡死。
     """
+    def _remain(cap: int) -> int:
+        cap = max(1, int(cap))
+        if not deadline:
+            return cap
+        left = deadline - time.time()
+        if left <= 0.2:
+            return 0
+        return max(1, min(cap, int(left)))
+
     official = is_official_api_url(url)
+    last: Exception = OSError("请求超时")
     # 1) 已知可用官方 IP：优先复用，快速失败则作废并走常规顺序
     cached = _cached_official_ip() if (official and not proxy) else ""
     if cached:
-        try:
-            return _pinned_https_get(url, cached, timeout=timeout, headers=headers)
-        except urllib.error.HTTPError:
-            _remember_official_ip(cached)       # 连接正常，续期
-            raise
-        except Exception:
-            _remember_official_ip("")
-    # 2) 常规路径（显式代理 / 直连 / 环境代理）
-    try:
-        r = http_get(url, proxy=proxy, timeout=timeout, headers=headers, direct=direct)
-        if official:
-            _remember_official_ip("")
-        return r
-    except urllib.error.HTTPError:
-        raise                      # 服务器已响应（401/403/404…），不需要换 IP 重试
-    except Exception as first_err:
-        if not official:
-            raise
-        last = first_err
-        for ip in GITHUB_API_FALLBACK_IPS:
+        t = _remain(timeout)
+        if t:
             try:
-                r = _pinned_https_get(url, ip, timeout=timeout, headers=headers)
-                _remember_official_ip(ip)
-                return r
+                return _pinned_https_get(url, cached, timeout=t, headers=headers)
             except urllib.error.HTTPError:
-                _remember_official_ip(ip)
+                _remember_official_ip(cached)       # 连接正常，续期
                 raise
-            except Exception as e:
-                last = e
-                continue
+            except Exception:
+                _remember_official_ip("")
+    # 2) 常规路径（显式代理 / 直连 / 环境代理）
+    #    默认解析 IP 被阻断时连接不会马上有结果：首次探测给较短预算（≤4s），
+    #    失败后立刻改走官方备用 IP，而不是先干等满一整个 timeout。
+    first_t = timeout
+    if official and not proxy:
+        first_t = min(timeout, 4)
+    t = _remain(first_t)
+    if t:
+        try:
+            r = http_get(url, proxy=proxy, timeout=t, headers=headers, direct=direct)
+            if official:
+                _remember_official_ip("")
+            return r
+        except urllib.error.HTTPError:
+            raise                  # 服务器已响应（401/403/404…），不需要换 IP 重试
+        except Exception as first_err:
+            if not official:
+                raise
+            last = first_err
+    if not official:
         raise last
+    for ip in GITHUB_API_FALLBACK_IPS:
+        t = _remain(timeout)
+        if not t:
+            break
+        try:
+            r = _pinned_https_get(url, ip, timeout=t, headers=headers)
+            _remember_official_ip(ip)
+            return r
+        except urllib.error.HTTPError:
+            _remember_official_ip(ip)
+            raise
+        except Exception as e:
+            last = e
+            continue
+    raise last
     
 
 def cfg_proxy(cfg: dict) -> str | None:
@@ -1312,9 +1339,13 @@ def check_github_token(token: str, proxy: str | None = None, timeout: int = 12) 
     # 未显式指定代理时 urllib 会读系统代理；若那是第三方代理，强制直连，绝不让 Token 外发
     sys_proxy = "" if proxy else _system_proxy_url()
     direct = bool(sys_proxy) and not is_local_proxy(sys_proxy)
+    # 总时限：默认地址 + 4 个官方备用 IP 串行时不能各自等满 timeout，
+    # 否则网络全断时单次检测可超过 1 分钟，退出时等待线程会被拖死。
+    budget = max(5, min(12, int(timeout)))
+    deadline = time.time() + budget
     try:
         with http_get_official(url, proxy=proxy or None, timeout=max(3, int(timeout)),
-                               headers=hdr, direct=direct) as r:
+                               headers=hdr, direct=direct, deadline=deadline) as r:
             data = json.load(r)
     except urllib.error.HTTPError as e:
         body = ""
@@ -1531,10 +1562,15 @@ def http_json(url: str, proxy: str | None, mirrors=None, retries: int = 1,
                 hdr["Authorization"] = f"Bearer {token}"
             try:
                 # 官方直连候选走 http_get_official：默认 DNS IP 被阻断时改连官方备用 IP
-                fn = http_get_official if official else http_get
-                with fn(u, proxy=px, timeout=10, headers=hdr,
-                        direct=bool(carries_token and not px and token_direct)) as r:
-                    data = json.load(r)
+                if official:
+                    r = http_get_official(u, proxy=px, timeout=10, headers=hdr,
+                                          direct=bool(carries_token and not px and token_direct),
+                                          deadline=deadline)
+                else:
+                    r = http_get(u, proxy=px, timeout=10, headers=hdr,
+                                 direct=bool(carries_token and not px and token_direct))
+                with r as resp:
+                    data = json.load(resp)
                 if validate is not None and not validate(data):
                     bad_shape = True
                     continue

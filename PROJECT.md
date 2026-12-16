@@ -388,3 +388,18 @@ python app.py --tray          # 后台静默启动（开机自启用这个）
 - **`contextMenuEvent` 的 `ThemedMenu` 要 `try/finally: m.deleteLater()`**：
   `exec()` 后 `if act is None: return` 会提前返回，销毁必须放在 `return` 之前且覆盖异常路径。
   三个项目同构，日常检查器早有此处理，更新器 / 音频 v1.6.31 / v1.10.7 补齐。
+
+## v1.6.40 补记：官方请求总时限
+
+- **`http_get_official(..., deadline=0.0)`**：「默认地址 → 4 个官方备用 IP」整条链共享
+  `deadline`（`time.time()` 绝对时刻）。每次连接前用 `_remain()` 算剩余预算，余额
+  ≤0.2s 直接放弃；未配 `deadline` 时保持原有单请求超时语义。
+- 第一次走默认解析地址的探测预算 `min(timeout, 4)` 秒：默认 IP 被阻断属于「连不上」
+  而不是「慢」，4 秒足够把好线路和坏线路分开；失败后立刻走官方备用 IP。
+  **不要把这个上限去掉**，否则每次冷启动首个请求都要白等满 10～25 秒。
+- `http_json()` 的官方直连候选调用 `http_get_official` 时传入函数的 `deadline`
+  （扫描总时限），并改用显式 `with` 读取响应；`HTTPError` 仍原样抛出，不触发换 IP。
+- **`check_github_token()` 预算 12 秒**：`budget = max(5, min(12, int(timeout)))`，
+  `deadline = time.time() + budget`，同时托底给 4s 首次探测。性能/退出要求：
+  `app._shutdown` 对 `_token_check_worker` 等 15 秒，线程必须能在 12 秒左右自然结束；
+  改预算时同步改 `_shutdown` 的等待值，否则退出仍可能 QThread 警告。

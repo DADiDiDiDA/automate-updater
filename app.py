@@ -1267,7 +1267,10 @@ class MainWindow(QWidget):
             for name in ("_ding_test_worker", "_token_check_worker"):
                 w = getattr(ps, name, None) if ps is not None else None
                 if w is not None and hasattr(w, "isRunning") and w.isRunning():
-                    w.wait(12000)
+                    # Token 检测有 12 秒总时限（见 core.check_github_token）；
+                    # 15 秒等待确保线程自然结束后再退出，不再触发 QThread 销毁警告
+                    if not w.wait(15000):
+                        w.wait(15000)
         finally:
             # 保存失败不能阻断退出（否则下次退出因 _shutting_down 直接 return，再也退不掉）
             try:
