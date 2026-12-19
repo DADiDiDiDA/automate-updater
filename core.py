@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.40"
+APP_VERSION = "1.6.41"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -3309,12 +3309,22 @@ def send_dingtalk_raw(ding_cfg: dict, text: str, title: str = APP_NAME) -> bool:
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=12) as r:
             body = r.read(64 * 1024)
-        # 业务失败（如加签错 310000）也当失败，别把 HTTP 200 当成功
+        # 业务失败（如加签错 310000）也当失败，别把 HTTP 200 当成功。
+        # 响应解析不出来（网关错误页 / 空响应 / 非 JSON）一律当失败：
+        # 以前这里 return True，会把「根本没送到钉钉」误报成成功，
+        # 测试按钮显示「发送成功」、定时通知也以为推到位了，用户被蒙在鼓里。
         try:
             data = json.loads(body.decode("utf-8"))
+            if not isinstance(data, dict):
+                return False
+            # 不能用 `or -1`：errcode=0（成功）会被 `0 or -1` 变成 -1 误判失败。
+            # 显式判 None 区分「键缺失」和「值为 0」。
+            errcode = data.get("errcode")
+            if errcode is None:
+                return False
+            return int(errcode) == 0
         except Exception:
-            return True
-        return int(data.get("errcode", 0) or 0) == 0
+            return False
     except Exception:
         return False
 

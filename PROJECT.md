@@ -403,3 +403,12 @@ python app.py --tray          # 后台静默启动（开机自启用这个）
   `deadline = time.time() + budget`，同时托底给 4s 首次探测。性能/退出要求：
   `app._shutdown` 对 `_token_check_worker` 等 15 秒，线程必须能在 12 秒左右自然结束；
   改预算时同步改 `_shutdown` 的等待值，否则退出仍可能 QThread 警告。
+
+## v1.6.41 补记：钉钉响应不能把解析失败当成功
+
+- `send_dingtalk_raw()` 的返回值用于「测试按钮」与定时通知的成功判定。钉钉返回
+  HTTP 200 但响应体不是 JSON（网关错误页 / 空响应 / HTML）时一律返回 `False`，
+  不能 `return True`——否则用户以为推送成功，实际根本没送到。
+- 判定只认 `errcode == 0`。**别写 `int(data.get("errcode", -1) or -1)`**：`errcode=0`
+  会被 `0 or -1` 变成 -1 误判为失败；正确做法是先 `errcode is None` 判缺失，再 `int()`。
+  与日常检查器 `send_dingtalk` 的口径保持一致。
