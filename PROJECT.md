@@ -34,7 +34,7 @@
 | `widgets.py` | 控件 | 与姊妹项目同源的通用控件（`NumberStepper`、`WrapLabel`、`ThemedCombo`、`Card`、`Badge`…） |
 | `theme.py` / `backdrop.py` | 主题 | 3 套皮肤 × 明暗；`tint()` / `flat()` / `scoped()`；玻璃背景实时取景 |
 | `tray.py` | 托盘 | 图标（蓝紫渐变 + 白箭头 + 红点角标）、右键菜单、悬停提示 |
-| `autostart.py` | 系统 | 开机自启注册表，值名 `AutomateUpdater` |
+| `autostart.py` | 系统 | 开机自启注册表，值名 `AutomateUpdater`；`repair()` 便携自愈（启动时把 Run 键里指向旧位置的路径改写为当前路径） |
 | `AutomateUpdater.spec` | 构建 | PyInstaller onefile，`assets/` 打进包，`console=False` |
 | `assets/` · `tools/` | 资源 / 开发脚本 | 图标；诊断用脚本（多数被 `.gitignore` 排除） |
 

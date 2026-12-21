@@ -1981,6 +1981,12 @@ def main() -> int:
               "示例: AutomateUpdater.exe --update --notify --quit-after --hidden\n"
               "      AutomateUpdater.exe --show")
         return 0
+    # 便携自愈：能走到这里说明程序已经从当前路径启动；
+    # 若 Run 键还指向旧路径（程序被移动过），马上改写成当前路径
+    try:
+        autostart.repair()
+    except Exception:
+        pass
     show = "--show" in args
     start_hidden = (any(a in ("--tray", "--silent", "--background", "--hidden", "-t")
                         for a in args) and not show)
