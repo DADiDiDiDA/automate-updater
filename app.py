@@ -2046,6 +2046,12 @@ def main() -> int:
         threading.Thread(target=core.cleanup_dlcache, daemon=True).start()
     except Exception:
         pass
+    # 运行期日志/残留文件：crash.log / config.save.log 已按行截断，
+    # .corrupt 副本、logs/error.log、陈旧备份按「7 天没再写过」清一遍
+    try:
+        core.cleanup_runtime()
+    except Exception:
+        pass
 
     QLocalServer.removeServer(ipc_key)            # 清理上次异常退出留下的名字
     server = QLocalServer()
@@ -2153,14 +2159,13 @@ def _excepthook(exc_type, exc, tb):
         # 兜底截断：60 秒合并只挡「同位置」刷屏，不同位置的异常轮流出现时
         # 每条仍完整落盘，长跑会无限累积（旧版本曾刷到 0.5MB）。600 行封顶，
         # 与 config.save.log 的截断保护一致。
-        try:
-            with open(log_path, encoding="utf-8") as f:
-                lines = f.readlines()
-            if len(lines) > 600:
-                with open(log_path, "w", encoding="utf-8") as f:
-                    f.writelines(lines[-600:])
-        except Exception:
-            pass
+        # 注意不能用字节数估算行数（短异常行 600 行只有几 KB，估算会漏截），
+        # 异常是低频事件（60 秒合并后每分钟最多一条），全量读开销可忽略。
+        with open(log_path, encoding="utf-8") as f:
+            lines = f.readlines()
+        if len(lines) > 600:
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.writelines(lines[-600:])
     except Exception:
         pass
     _EXC_LOG.update(sig=sig, at=now, repeat=0)

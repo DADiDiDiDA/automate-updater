@@ -431,3 +431,20 @@ python app.py --tray          # 后台静默启动（开机自启用这个）
 - 判定只认 `errcode == 0`。**别写 `int(data.get("errcode", -1) or -1)`**：`errcode=0`
   会被 `0 or -1` 变成 -1 误判为失败；正确做法是先 `errcode is None` 判缺失，再 `int()`。
   与日常检查器 `send_dingtalk` 的口径保持一致。
+
+## v1.6.43 补记：日志/缓存保留 7 天清理
+
+- **`cleanup_runtime(keep_days=7)`**（core.py，`cleanup_dlcache` 之后）：启动时
+  由 `main()`（app.py，dlcache 清理线程旁）同步调一次。
+- **删什么**：`crash.log.1/.2/.3` 与 `config.save.log.1/.2`（旧版可能产生的轮转，
+  当前版本 600/200 行截断不再轮转，防御性保留）、`config.json.corrupt` /
+  `config.user.json.corrupt` / `records.json.corrupt` 损坏副本、`logs/` 下
+  `error.log` 等无截断保护的日志——全部按 mtime 超 7 天删除。
+- **绝不删**：`config.json` / `config.user.json` / `records.json` / `dlcache`
+  正在下载的 `.part`（它们由各自逻辑管理）。
+- **`_backup_config_file` 时间+数量双重上限**：`keep_days=7` + `max_keep=400`。
+  时间为主（7 天内全部保留可回滚），数量 400 只是同分钟高频写入的极端兜底。
+  原 20 份数量上限是坑：保存约每 30 分钟~1 小时一份，20 份只覆盖一天不到，
+  旧备份仍永久堆积。调用点无需改（新参数有默认值）。
+- 细节：`_RUNTIME_KEEP_DAYS = 7` 常量；清理函数返回删除文件数（测试用）。
+  备份 300 份 7 天内不误删、8 天前全清，已由验证脚本确认。

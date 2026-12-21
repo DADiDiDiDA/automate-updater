@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.42"
+APP_VERSION = "1.6.43"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -230,6 +230,59 @@ def cleanup_dlcache(keep_days: int = 7, max_bytes: int = 2 * 1024 ** 3) -> int:
         except OSError:
             continue
     return freed
+
+
+_RUNTIME_KEEP_DAYS = 7      # 运行期日志/残留文件统一保留 7 天
+
+
+def cleanup_runtime(keep_days: int = _RUNTIME_KEEP_DAYS) -> int:
+    """清理运行期累积的日志与残留文件，返回清理的文件数。
+
+    crash.log / config.save.log 已有行数截断，但轮转与截断都不改时间维度：
+    `.corrupt` 损坏副本、logs/error.log、陈旧备份等文件长期运行会永久堆积。
+    这里把「超过 keep_days 天没再写过」的日志/残留下游文件一并清掉。
+    """
+    removed = 0
+    now = time.time()
+    cutoff = now - keep_days * 86400
+    base = config_dir()
+
+    # 1) 配置目录里的日志轮转 / 损坏副本
+    for n in ("crash.log.1", "crash.log.2", "crash.log.3",
+              "config.save.log.1", "config.save.log.2",
+              "config.user.json.corrupt", "config.json.corrupt"):
+        p = os.path.join(base, n)
+        try:
+            if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+                os.remove(p)
+                removed += 1
+        except OSError:
+            pass
+
+    # 2) logs/ 目录（error.log 等，无截断保护，按时间清）
+    logs_dir = os.path.join(base, "logs")
+    try:
+        for f in os.listdir(logs_dir):
+            p = os.path.join(logs_dir, f)
+            try:
+                if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+                    os.remove(p)
+                    removed += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+    # 3) ancestors 记录（records.json.corrupt 等备份）
+    for n in ("records.json.corrupt",):
+        p = os.path.join(base, n)
+        try:
+            if os.path.isfile(p) and os.path.getmtime(p) < cutoff:
+                os.remove(p)
+                removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def default_config() -> dict:
@@ -989,7 +1042,15 @@ def _merge_protected_from_disk(cfg: dict) -> list[str]:
     return merged
 
 
-def _backup_config_file(path: str, prefix: str, stamp: str, bdir: str) -> None:
+def _backup_config_file(path: str, prefix: str, stamp: str, bdir: str,
+                        keep_days: int = 7, max_keep: int = 400) -> None:
+    """留一份配置备份，并按「时间 + 数量」双重上限清理。
+
+    数量上限只是极端情况兜底（同一分钟被高频写入几十次时收敛），真正的主导
+    规则是时间：保留 keep_days 天内所有备份，超期一律删。保存频率约每 30 分钟
+    ~1 小时一份，7 天 ≈ 168~336 份，max_keep=400 不会提前截掉 7 天内的备份；
+    若未来提高保存频率，数量兜底仍能防止目录无限膨胀。
+    """
     try:
         if not os.path.exists(path):
             return
@@ -997,8 +1058,20 @@ def _backup_config_file(path: str, prefix: str, stamp: str, bdir: str) -> None:
         name = f"{prefix}-{stamp}-{os.getpid()}.json"
         if not any(f.startswith(prefix + "-" + stamp[:12]) for f in os.listdir(bdir)):
             shutil.copy2(path, os.path.join(bdir, name))
+        now = time.time()
+        cutoff = now - keep_days * 86400
         files = sorted(f for f in os.listdir(bdir) if f.startswith(prefix + "-"))
-        for old in files[:-20]:
+        kept = []
+        for f in files:
+            p = os.path.join(bdir, f)
+            try:
+                if os.path.getmtime(p) < cutoff:
+                    os.remove(p)
+                    continue
+            except OSError:
+                pass
+            kept.append(f)
+        for old in kept[:-max_keep]:
             try:
                 os.remove(os.path.join(bdir, old))
             except Exception:
