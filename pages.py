@@ -627,6 +627,9 @@ class ThemedDialog(QDialog):
         super().__init__(parent)
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+        # 每次 exec() 创建新对话框：不带删除属性的话，关闭后 C++ 对象仍挂在
+        # 父窗口 children 下（Python 引用已消失），常驻托盘反复打开会累积 widget
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.setModal(True)
         self.setMinimumWidth(width)
         self._drag_pos = None

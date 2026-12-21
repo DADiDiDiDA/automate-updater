@@ -389,6 +389,25 @@ python app.py --tray          # 后台静默启动（开机自启用这个）
   `exec()` 后 `if act is None: return` 会提前返回，销毁必须放在 `return` 之前且覆盖异常路径。
   三个项目同构，日常检查器早有此处理，更新器 / 音频 v1.6.31 / v1.10.7 补齐。
 
+## v1.6.42 补记：弹层键盘关闭与对话框生命周期
+
+- **自绘弹层必须自己处理 ESC**：`ThemedMenu`（右键菜单 / 托盘菜单）与 `_PopupCard`
+  （下拉弹层）没有原生 `QMenu` 的键盘行为——`Qt.Popup` 只在鼠标外点/失焦时关闭，
+  按 ESC 处于无效状态菜单/下拉会一直挂着。两者都补了 `keyPressEvent`：
+  `Qt.Key_Escape → self.close()`，`exec()` 阻塞循环由 `hideEvent` 收尾（`_loop.quit()`）。
+- **`ThemedDialog` 系对话框要 `WA_DeleteOnClose`**：带 parent 的 `QDialog` 在 Python
+  引用消失后 C++ 对象仍挂在父窗口 children 下（`exec()` 已返回但没销毁），常驻托盘
+  反复打开「绑定仓库 / 手动版本 / 保留 / 策略」等对话框会累积 widget。加
+  `setAttribute(Qt.WA_DeleteOnClose, True)`；异步回调（`_on_nodes_synced` → 
+  `dlg.set_nodes_info()`）已有 `try/except RuntimeError` 防护，关闭后回调不再崩。
+- **`Engine._user_map(key)` / `_user_map_or_set(key)`**：`install_mode_map` /
+  `preserve_map` / `manual_versions` 三个用户 map 读取统一走「`isinstance(dict)` 判定」，
+  `or {}` 兜不住真值非 dict（手改损坏的 `config.user.json` 把键写成字符串会
+  `AttributeError`）。写入侧 `_user_map_or_set` 遇到非 dict 直接置空 dict 修复。
+- **crash.log 加 600 行绝对兜底**：60 秒同类合并只挡「同位置」刷屏，不同位置的异常
+  轮流出现时每条仍完整落盘（旧版曾刷到 0.5MB）。与 `config.save.log` 的 200/300 行
+  截断同一套保护模式。
+
 ## v1.6.40 补记：官方请求总时限
 
 - **`http_get_official(..., deadline=0.0)`**：「默认地址 → 4 个官方备用 IP」整条链共享

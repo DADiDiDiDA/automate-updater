@@ -203,6 +203,14 @@ class ThemedMenu(QWidget):
             self._loop.quit()
         super().hideEvent(e)
 
+    def keyPressEvent(self, e):
+        # 自绘菜单没有原生 QMenu 的键盘行为：按 ESC 必须自己关闭，
+        # 否则菜单会一直挂在那里（不处理就等鼠标外点，但键盘无效）
+        if e.key() == Qt.Key_Escape:
+            self.close()
+            return
+        super().keyPressEvent(e)
+
     # ---------- 弹出 ----------
     def exec(self, global_pos) -> _MenuAction | None:
         """弹出并阻塞，返回被点中的动作（未选择返回 None），同 QMenu.exec。"""
@@ -1489,6 +1497,14 @@ class _PopupCard(QWidget):
     def _pick(self, key: str) -> None:
         self.picked.emit(key)
         self.close()
+
+    def keyPressEvent(self, e):
+        # 下拉弹层也要响应 ESC：不处理的话键盘按 ESC 关不掉
+        #（Qt.Popup 只在鼠标外点/失焦时才会消失）
+        if e.key() == Qt.Key_Escape:
+            self.close()
+            return
+        super().keyPressEvent(e)
 
     def popup_at(self, anchor: QWidget) -> None:
         gp = anchor.mapToGlobal(QPoint(0, anchor.height() + 6))

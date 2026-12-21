@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.41"
+APP_VERSION = "1.6.42"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -1822,7 +1822,11 @@ def _ver_parts(s: str):
     """
     s = (s or "").strip().lstrip("vV")
     s = s.split("+", 1)[0]
-    m = re.search(r"(\d+(?:\.\d+)*)(?:[-_.]?([A-Za-z0-9][A-Za-z0-9_.-]*))?$", s)
+    # 主版本取「最右侧的完整带点数字组」：前面只允许真正的版本分隔符
+    # （字符串开头 / - / _ / . / v），字母（如 M9A 前缀里的 M）不算分隔符——
+    # 否则 `M9A-v1.2.3` 会把前缀数字 9 误当主版本，比较时永远误报更新。
+    # 主版本后只允许预发布段或直接结束；预发布段自身可含数字（beta.10 / rc.1）。
+    m = re.search(r"(?:^|[-_.vV])(\d+(?:\.\d+)*)(?:[-_.]?([A-Za-z][A-Za-z0-9_.-]*))?$", s)
     if not m:
         return None, None
     try:
@@ -1989,6 +1993,23 @@ class Engine:
         self._target_locks_guard = threading.Lock()
         self.records = self._load_records()
 
+    def _user_map(self, key: str) -> dict:
+        """取用户数据字典（install_mode_map / preserve_map / manual_versions）。
+
+        配置经 _normalize 加载时已清洗成 dict，但文件被手改/损坏可能变成其他真值，
+        `or {}` 兜不住非 dict（字符串/数字），直接 .get() 会崩。这里统一判类型，
+        与 resolve_proxy 的 isinstance 防御风格一致。
+        """
+        v = self.cfg.get(key)
+        return v if isinstance(v, dict) else {}
+
+    def _user_map_or_set(self, key: str) -> dict:
+        """取用户数据字典；非 dict 时置空 dict 直接修复（写入侧）。"""
+        v = self.cfg.get(key)
+        if not isinstance(v, dict):
+            v = self.cfg[key] = {}
+        return v
+
     def _lock_for(self, path: str) -> threading.Lock:
         """按规范化目标路径取锁，更新与撤销对同一目录互斥，防止并发删除/复制出混合版本。"""
         key = os.path.normcase(os.path.realpath(path))
@@ -2025,7 +2046,7 @@ class Engine:
 
     # ---------- 手动标记的本地版本 ----------
     def manual_version(self, name: str) -> str:
-        mv = self.cfg.get("manual_versions") or {}
+        mv = self._user_map("manual_versions")
         return str(mv.get((name or "").lower(), "") or "")
 
     def set_manual_version(self, name: str, ver: str) -> None:
@@ -2033,7 +2054,7 @@ class Engine:
         if not key:
             return
         with self._cfg_lock:
-            mv = self.cfg.setdefault("manual_versions", {})
+            mv = self._user_map_or_set("manual_versions")
             if str(ver or "").strip():
                 mv[key] = str(ver).strip()
             else:
@@ -2373,7 +2394,7 @@ class Engine:
                     it.status = "unbound"
                     it.detail = "未识别到 GitHub 仓库，可在「程序」里手动绑定"
                 it.mode = self.install_mode_for(name)
-                it.mode_over = bool(((self.cfg.get("install_mode_map") or {}).get(name.lower())))
+                it.mode_over = bool(self._user_map("install_mode_map").get(name.lower()))
                 items.append(it)
         return items
 
@@ -2399,7 +2420,7 @@ class Engine:
 
     def preserve_for(self, name: str, spec: dict) -> list:
         """某程序更新时要保留的文件夹名：单程序自定义优先，否则用全局列表。"""
-        custom = (self.cfg.get("preserve_map") or {}).get((name or "").lower())
+        custom = self._user_map("preserve_map").get((name or "").lower())
         if custom and custom.get("custom"):
             base = list(custom.get("list") or [])
         else:
@@ -2411,7 +2432,7 @@ class Engine:
 
     def set_preserve_map(self, name: str, names: list | None) -> None:
         """写入单程序的保留列表；names 为 None 表示改回跟随全局。"""
-        pm = self.cfg.setdefault("preserve_map", {})
+        pm = self._user_map_or_set("preserve_map")
         key = (name or "").lower()
         if not key:
             return
@@ -2426,7 +2447,7 @@ class Engine:
 
     def install_mode_for(self, name: str) -> str:
         """某程序更新时实际使用的策略：单程序覆盖优先，否则用全局默认。"""
-        override = (self.cfg.get("install_mode_map") or {}).get((name or "").lower())
+        override = self._user_map("install_mode_map").get((name or "").lower())
         if override in INSTALL_MODES:
             return override
         g = (self.cfg.get("update") or {}).get("install_mode", DEFAULT_INSTALL_MODE)
@@ -2437,7 +2458,7 @@ class Engine:
         key = (name or "").lower()
         if not key:
             return
-        mm = self.cfg.setdefault("install_mode_map", {})
+        mm = self._user_map_or_set("install_mode_map")
         if mode in INSTALL_MODES:
             mm[key] = mode
         else:

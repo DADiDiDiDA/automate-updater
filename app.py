@@ -2150,6 +2150,17 @@ def _excepthook(exc_type, exc, tb):
                 f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n"
                         f"[上一条同类异常在 60 秒内又出现 {_EXC_LOG['repeat']} 次，已合并]\n")
             f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n{text}")
+        # 兜底截断：60 秒合并只挡「同位置」刷屏，不同位置的异常轮流出现时
+        # 每条仍完整落盘，长跑会无限累积（旧版本曾刷到 0.5MB）。600 行封顶，
+        # 与 config.save.log 的截断保护一致。
+        try:
+            with open(log_path, encoding="utf-8") as f:
+                lines = f.readlines()
+            if len(lines) > 600:
+                with open(log_path, "w", encoding="utf-8") as f:
+                    f.writelines(lines[-600:])
+        except Exception:
+            pass
     except Exception:
         pass
     _EXC_LOG.update(sig=sig, at=now, repeat=0)
