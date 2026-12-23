@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.44"
+APP_VERSION = "1.6.45"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -194,6 +194,9 @@ def config_path() -> str:
     return os.path.join(config_dir(), "config.json")
 
 
+_DL_RECENT_WRITE_SEC = 600      # 「刚写入」宽限期：总量超限也不清这 10 分钟内写过的文件
+
+
 def cleanup_dlcache(keep_days: int = 7, max_bytes: int = 2 * 1024 ** 3) -> int:
     """清理下载缓存（dlcache）：返回释放的字节数。
 
@@ -219,9 +222,16 @@ def cleanup_dlcache(keep_days: int = 7, max_bytes: int = 2 * 1024 ** 3) -> int:
         return 0
     freed = 0
     total = sum(f[1] for f in files)
+    # `.part` 是正在续传（或上次取消/断网留下的）断点：这里绝不能删，否则每次
+    # 启动都从头重下。只有下载流程里的校验失败/成功安装才会删它。
+    # 总量超限分支也留时间宽限：刚写过的文件（任务可能还没真正结束、或启动清理
+    # 线程与下载线程交错）不能因为总量刚好超标就被顺手清掉。
     for p, size, mtime in sorted(files, key=lambda f: f[2]):
+        if p.lower().endswith(".part"):
+            continue
         expired = keep_days > 0 and (now - mtime) > keep_days * 86400
-        if not expired and total <= max_bytes:
+        over = total > max_bytes and (now - mtime) > _DL_RECENT_WRITE_SEC
+        if not expired and not over:
             continue
         try:
             os.remove(p)
@@ -2288,7 +2298,7 @@ class Engine:
     # ---------- 上次检查快照 ----------
     SNAP_FIELDS = ("status", "local", "remote", "detail", "published", "local_manual",
                    "local_size", "asset", "asset_size", "asset_digest", "download_url",
-                   "anchor", "updated_at", "notes")
+                   "anchor", "updated_at", "notes", "notes_url", "asset_options")
 
     def save_snapshot(self, items) -> None:
         """把本次检查结果存下来：当天不再重复联网时，界面仍显示上次的结论。"""
@@ -3354,17 +3364,46 @@ class Engine:
             it.detail = f"还原失败：{short(str(e), 90)}"
             return it
         # 还原后重新读本地版本：元数据缺失时绝不能把已还原的旧版标成「最新」
-        new_local = ver or read_local_version(it.path, it.version_spec, it.name, self.records)
+        rk = self._record_key(it)
+        spec_type = (it.version_spec or {}).get("type")
         if ver:
-            self.records["versions"][self._record_key(it)] = ver
+            new_local = ver
+        elif spec_type == "record":
+            # 版本只能从 records.versions 读，而那里记的是「更新后的版本」，撤销后已失效；
+            # 拿它当当前版本会把还原出来的旧版误标成最新，只能按未知处理，等重新检查。
+            new_local = ""
+        else:
+            new_local = read_local_version(it.path, it.version_spec, it.name, self.records,
+                                           record_key=rk)
+        if ver:
+            self.records["versions"][rk] = ver
             self.save_records(update_last_scan=False)
+        elif new_local:
+            # 备份没有元数据，但从还原后的文件读出了真实版本：同步纠正记录。
+            # 否则 records 里留着「更新后的版本」，下次 apply_snapshot 会把它
+            # 当成更权威的值，把刚撤销的旧版又回弹成「已最新」。
+            if self.records.get("versions", {}).get(rk) != new_local:
+                self.records["versions"][rk] = new_local
+                self.save_records(update_last_scan=False)
+        else:
+            # 既没有备份元数据、也读不出本地版本：旧记录若还是更新后的版本号就是
+            # 过期信息，继续留着会让下次 apply_snapshot 把它纠正回「已最新」。
+            if self.records.get("versions", {}).pop(rk, None) is not None:
+                self.save_records(update_last_scan=False)
         it.local = new_local or it.local
         it.state = "idle"          # 撤销完成归 idle，让行按钮恢复「更新」；不要用 done（会被显示成「已最新」禁用）
         if it.remote and new_local:
             it.status = "update" if ver_gt(it.remote, new_local) else "latest"
         else:
-            it.status = "latest"
-        it.detail = f"已撤销更新，恢复到 {new_local or '备份版本'}（清理 {removed} 项，还原 {copied} 项）"
+            # 版本未知时不能无条件标「已最新」：那会让用户永远收不到后续更新提示。
+            # 用还原前的 it.local 再判一次只能得到「比它旧」的错误方向，干脆标成
+            # 待确认，并在提示里让用户重新检查（扫描会重新读出版本并归位）。
+            it.status = "unknown"
+        tail = f"（清理 {removed} 项，还原 {copied} 项）"
+        if new_local:
+            it.detail = f"已撤销更新，恢复到 {new_local}{tail}"
+        else:
+            it.detail = f"已撤销更新，但无法确认当前版本，请重新检查{tail}"
         pr(1.0, "完成")
         return it
 

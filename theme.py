@@ -232,6 +232,19 @@ def flat(w) -> None:
     scoped(w, "background: transparent;")
 
 
+def compact_btn(btn, height: int) -> None:
+    """给固定矮高度的按钮（<= 28px）打上紧凑标记：全局样式表把上下内边距压到 3px。
+
+    背景：默认 QPushButton / #ghost / #danger / #soft 都是上下 8px 内边距，
+    自然高度 33px；一旦 setFixedHeight(28) 甚至 26，中间只剩 12/10px，
+    而 13px 字号实际需要约 15px 墨迹高度 —— 字会被上下各裁掉 1~2px（实测）。
+    不要靠四处改 padding：统一打属性，由 build_qss 里的规则收口。
+    """
+    btn.setFixedHeight(height)
+    if height <= 28:
+        btn.setProperty("compact", "true")
+
+
 def build_qss(p: Palette) -> str:
     """根据调色板生成全局样式表。"""
     return f"""
@@ -317,6 +330,16 @@ def build_qss(p: Palette) -> str:
         text-decoration: none;
     }}
     QPushButton#link:hover {{ color: {p.accent_hover}; }}
+
+    /* ---------- 矮按钮（compact，由 compact_btn() 标记）----------
+       固定高度 <= 28 时，上下 8px 内边距会把 15px 的文字墨迹裁掉 1~2px（实机像素确认）。
+       按样式名逐个追加规则压到紧凑内边距，否则会被上面的同名规则覆盖。 */
+    QPushButton#ghost[compact="true"],
+    QPushButton#danger[compact="true"],
+    QPushButton#soft[compact="true"],
+    QPushButton#tonal[compact="true"] {{ padding: 3px 12px; }}
+    QPushButton#primary[compact="true"] {{ padding: 4px 12px; }}
+    QPushButton#link[compact="true"] {{ padding: 1px 6px; }}
 
     /* ---------- 输入框 ---------- */
     QLineEdit, QSpinBox {{

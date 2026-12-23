@@ -15,8 +15,8 @@ from PySide6.QtWidgets import (QDialog, QFileDialog,
                                QStackedWidget, QVBoxLayout, QWidget)
 
 from backdrop import BACKDROP, paint_glass
-from theme import (GLYPH, PRESET_HINTS, PRESET_LABELS, PRESET_ORDER, THEME, flat, glyph_font,
-                   qc, rgba, scoped, tint)
+from theme import (GLYPH, PRESET_HINTS, PRESET_LABELS, PRESET_ORDER, THEME, compact_btn, flat,
+                   glyph_font, qc, rgba, scoped, tint)
 from widgets import (Card, Chip, ExpandSetting, Glyph, NumberStepper, ProgramRow, ProgressLine,
                      SearchBox, SegmentedControl, SettingGroup, SettingRow, StatTile, TabButton,
                      ThemedCombo, ToggleSwitch, WrapLabel)
@@ -122,7 +122,7 @@ class SecretEdit(QWidget):
         self._btn = QPushButton("显示")
         self._btn.setObjectName("link")
         self._btn.setCursor(Qt.PointingHandCursor)
-        self._btn.setFixedHeight(28)
+        compact_btn(self._btn, 28)
         self._btn.clicked.connect(self._toggle)
         lay.addWidget(self._btn, 0, Qt.AlignVCenter)
 
@@ -972,7 +972,7 @@ class MirrorDialog(ThemedDialog):
             b = QPushButton("删除")
             b.setObjectName("ghost")
             b.setCursor(Qt.PointingHandCursor)
-            b.setFixedHeight(26)
+            compact_btn(b, 26)
             b.clicked.connect(lambda _=False, u=url: self._remove(u))
             h.addWidget(b)
             self.rows_lay.addWidget(row)
@@ -1354,14 +1354,14 @@ class RootRow(QWidget):
 
         self.ex_btn = QPushButton("排除…")
         self.ex_btn.setObjectName("ghost")
-        self.ex_btn.setFixedHeight(28)
+        compact_btn(self.ex_btn, 28)
         self.ex_btn.setCursor(Qt.PointingHandCursor)
         self.ex_btn.clicked.connect(self._edit_excludes)
         lay.addWidget(self.ex_btn)
 
         self.del_btn = QPushButton("移除")
         self.del_btn.setObjectName("danger")
-        self.del_btn.setFixedHeight(28)
+        compact_btn(self.del_btn, 28)
         self.del_btn.setCursor(Qt.PointingHandCursor)
         self.del_btn.clicked.connect(lambda: self.removed.emit(self.root.get("path", "")))
         lay.addWidget(self.del_btn)
@@ -1973,7 +1973,7 @@ class SettingsPage(QWidget):
         self.token_gen_btn = QPushButton("生成 Token →")
         self.token_gen_btn.setObjectName("link")
         self.token_gen_btn.setCursor(Qt.PointingHandCursor)
-        self.token_gen_btn.setFixedHeight(28)
+        compact_btn(self.token_gen_btn, 28)
         self.token_gen_btn.setToolTip(
             "用默认浏览器打开 github.com/settings/tokens 生成 Token（无需勾选任何权限）")
         self.token_gen_btn.clicked.connect(lambda: core.open_url(core.TOKEN_CREATE_URL))
@@ -2330,7 +2330,7 @@ class StrategyPage(QWidget):
         self.go_progs_btn = QPushButton("去程序页")
         self.go_progs_btn.setObjectName("ghost")
         self.go_progs_btn.setCursor(Qt.PointingHandCursor)
-        self.go_progs_btn.setFixedHeight(28)
+        compact_btn(self.go_progs_btn, 28)
         self.go_progs_btn.setToolTip("在「程序」页点程序行标题旁的策略徽章，或右键 →「更新策略…」")
         self.go_progs_btn.clicked.connect(self.goto_programs.emit)
         pl2.addWidget(self.go_progs_btn, 0)

@@ -468,12 +468,13 @@ class MainWindow(QWidget):
         super().__init__()
         self.cfg = core.load_config()
         # 命令行指令：--check / --update / --notify / --quit-after / --show。
-        # 单实例转发来的指令会覆盖这里的 _cli，见 _dispatch_cli()。
-        self._cli: dict = dict(cli or {})
+        # 单实例转发来的指令统一进 _cli_queue，由 _submit_cli() 排队，不覆盖正在跑的那条。
+        self._cli_queue: list[dict] = [dict(cli)] if cli else []
+        self._cli_run: dict = {}
         self._cli_active = False
-        self._cli_pending: dict | None = None
         self._cli_wait_update = False
         self._cli_summary: dict = {}
+        self._cli_quit_pending = False
         THEME.set_preset(self.cfg.get("ui", {}).get("preset", "acrylic"))
         THEME.set_mode(self.cfg.get("ui", {}).get("theme", "auto"))
         THEME.set_blur(bool(self.cfg.get("ui", {}).get("blur", True)))
@@ -545,7 +546,8 @@ class MainWindow(QWidget):
         shot = os.environ.get("AM_SHOT", "").strip()
         if shot:
             QTimer.singleShot(2600, lambda: self._dev_shot(shot))
-        if self._cli.get("check") or self._cli.get("update") or self._cli.get("notify"):
+        first_cli = self._cli_queue[0] if self._cli_queue else {}
+        if first_cli.get("check") or first_cli.get("update") or first_cli.get("notify"):
             # 带任务指令时不能再走「今天已检查就跳过」的启动流程：计划任务要的是
             # 每次都真的查一遍（--notify 单独使用则直接播报当前缓存的结论）。
             QTimer.singleShot(300, self._run_cli_action)
@@ -1146,17 +1148,38 @@ class MainWindow(QWidget):
             self.tray and self.tray.notify(title, body)
 
     # ---------- 命令行指令（--check / --update / --notify / --quit-after） ----------
+    def _submit_cli(self, cli: dict) -> None:
+        """接收一条命令行指令（启动参数或单实例转发）：入队，空闲就立刻跑，忙则等收尾再接上。"""
+        if not cli:
+            return
+        q = getattr(self, "_cli_queue", None)
+        if q is None:
+            q = self._cli_queue = []
+        q.append(dict(cli))
+        self._drain_cli_pending()
+
+    def _cli_busy(self) -> bool:
+        """当前是否有任务（普通扫描/更新/撤销，或正在执行的 CLI 指令）占着引擎。"""
+        if getattr(self, "_cli_active", False):
+            return True
+        return bool((self.scan_worker and self.scan_worker.isRunning()) or
+                    (self.update_worker and self.update_worker.isRunning()) or
+                    (self._undo_worker and self._undo_worker.isRunning()))
+
     def _run_cli_action(self) -> None:
-        """执行一次命令行任务；已有任务在跑就先排队，不并发抢同一批 items。"""
-        cli = dict(self._cli or {})
+        """执行队首的命令行任务；已有任务在跑就先留在队列里，不并发抢同一批 items。"""
+        queue = getattr(self, "_cli_queue", None) or []
+        if not queue:
+            return
+        if self._cli_busy():
+            return
+        cli = dict(queue.pop(0))
         if not (cli.get("check") or cli.get("update") or cli.get("notify")):
+            # 空指令直接跳过，接着看下一条
+            self._drain_cli_pending()
             return
-        if ((self.scan_worker and self.scan_worker.isRunning()) or
-                (self.update_worker and self.update_worker.isRunning()) or
-                (self._undo_worker and self._undo_worker.isRunning())):
-            self._cli_pending = cli
-            return
-        self._cli = cli
+        # 运行中的参数单独存一份：之后再来的转发只进队列，不会串掉这条的 notify/quit_after
+        self._cli_run = cli
         self._cli_active = True
         self._cli_summary = {}
         self._cli_wait_update = bool(cli.get("update"))
@@ -1204,12 +1227,15 @@ class MainWindow(QWidget):
         return True
 
     def _cli_finish(self) -> None:
-        """收尾：按 --notify 通知一次，按 --quit-after 退出，再执行排队的指令。"""
+        """收尾：按 --notify 通知一次；队列还有指令就先接上，全部跑完再按 --quit-after 退出。"""
         if not getattr(self, "_cli_active", False):
             return
         summary = self._cli_summary or {"title": "指令执行完成", "body": ""}
-        want_notify = bool(self._cli.get("notify"))
-        quit_after = bool(self._cli.get("quit_after"))
+        run = getattr(self, "_cli_run", None) or {}
+        want_notify = bool(run.get("notify"))
+        # 二次实例转发的指令不带 quit_after，常驻实例不会被计划任务退掉
+        if run.get("quit_after"):
+            self._cli_quit_pending = True
         self._cli_active = False
         self._cli_wait_update = False
         if want_notify:
@@ -1218,17 +1244,31 @@ class MainWindow(QWidget):
                              summary.get("body", ""))
             except Exception:
                 pass
-        # 二次实例转发的指令不带 quit_after，常驻实例不会被计划任务退掉
-        if quit_after:
-            QTimer.singleShot(400, self.quit_app)
+        if self._cli_queue:
+            # 后面还有排队的指令：先跑完它们，退出留给队列排空那一刻
+            self._drain_cli_pending()
+            return
+        if self._cli_quit_pending:
+            self._cli_quit_pending = False
+            QTimer.singleShot(400, self._quit_after_cli)
         self._drain_cli_pending()
 
+    def _quit_after_cli(self) -> None:
+        """--quit-after 的延迟退出：这段时间若又来了新指令，就让它先跑完再退。"""
+        if self._cli_queue or self._cli_active:
+            # 400ms 宽限里来了新指令：把退出标志补回去，等这条跑完后
+            # _cli_finish 会重新排一个 400ms 定时器，避免「既不退出也不再退」。
+            self._cli_quit_pending = True
+            return
+        self.quit_app()
+
     def _drain_cli_pending(self) -> None:
-        pending = self._cli_pending
-        self._cli_pending = None
-        if pending:
-            self._cli = pending
-            QTimer.singleShot(0, self._run_cli_action)
+        """任务收尾后把排队的指令接上（扫描/更新/撤销结束和 CLI 自己结束都会调）。"""
+        if not getattr(self, "_cli_queue", None):
+            return
+        if self._cli_busy():
+            return
+        QTimer.singleShot(0, self._run_cli_action)
 
     def _set_autostart(self, on: bool) -> None:
         ok = autostart.set_enabled(bool(on), silent=True)
@@ -1402,6 +1442,9 @@ class MainWindow(QWidget):
         self.scan_worker.progress.connect(self._on_scan_progress)
         self.scan_worker.stage.connect(self._on_scan_stage)
         self.scan_worker.finished_all.connect(self._on_scan_finished)
+        # finished_all 在 run() 的 finally 里发出，此时线程可能还没真正退出；
+        # 等线程真的结束再排空一次，避免排队的 CLI 指令因「仍显示在跑」再次滞留
+        self.scan_worker.finished.connect(self._drain_cli_pending)
         self.scan_worker.start()
 
     def _on_scan_stage(self, msg: str) -> None:
@@ -1416,6 +1459,14 @@ class MainWindow(QWidget):
         self.page_home.set_scan_state(True, done, total, name)
 
     def _on_scan_finished(self, items) -> None:
+        try:
+            self._handle_scan_finished(items)
+        finally:
+            # 普通扫描/更新/撤销任务结束时，把忙时排队的 CLI 指令接着跑掉。
+            # 以前只在 _cli_finish 里排空，普通任务占住时排队的计划任务会一直等。
+            self._drain_cli_pending()
+
+    def _handle_scan_finished(self, items) -> None:
         self.page_home.set_scan_state(False)
         # 取消 / 异常时没有收到 item_ready 的行不会自己复位，统一清掉「检查中」并刷新
         for it in self.items:
@@ -1633,6 +1684,7 @@ class MainWindow(QWidget):
         self.update_worker.item_progress.connect(self._on_update_progress)
         self.update_worker.item_done.connect(self._on_update_done)
         self.update_worker.finished_all.connect(self._on_update_all_done)
+        self.update_worker.finished.connect(self._drain_cli_pending)
         self.update_worker.start()
 
     def _on_update_started(self, item) -> None:
@@ -1658,6 +1710,12 @@ class MainWindow(QWidget):
         self.progs_list.update_item(item)
 
     def _on_update_all_done(self, items) -> None:
+        try:
+            self._handle_update_all_done(items)
+        finally:
+            self._drain_cli_pending()
+
+    def _handle_update_all_done(self, items) -> None:
         ok = sum(1 for i in items if i.state == "done")
         bad = sum(1 for i in items if i.state == "failed")
         # 有失败项时清掉自动更新去重标记，下轮扫描会重试，避免「失败一次就再也不更新」
@@ -1776,9 +1834,16 @@ class MainWindow(QWidget):
         self.progs_list.update_item(it)
         self._undo_worker = UndoWorker(self.engine, it)
         self._undo_worker.done.connect(self._on_undo_done)
+        self._undo_worker.finished.connect(self._drain_cli_pending)
         self._undo_worker.start()
 
     def _on_undo_done(self, it) -> None:
+        try:
+            self._handle_undo_done(it)
+        finally:
+            self._drain_cli_pending()
+
+    def _handle_undo_done(self, it) -> None:
         ok = it.state != "failed"
         self.toast.show_text(f"{it.name}：{it.detail}", ok=ok)
         for i, old in enumerate(self.items):
@@ -2089,8 +2154,7 @@ def main() -> int:
                 # 把常驻托盘一起退掉（与日常检查器的转发语义一致）
                 c.pop("quit_after", None)
                 if c.get("check") or c.get("update") or c.get("notify"):
-                    win._cli = c
-                    QTimer.singleShot(0, win._run_cli_action)
+                    win._submit_cli(c)
                 if payload.get("show") or not payload.get("hidden"):
                     win.show_main()
 
@@ -2111,8 +2175,7 @@ def main() -> int:
                 # 把常驻托盘一起退掉（与日常检查器的转发语义一致）
                 c.pop("quit_after", None)
                 if c.get("check") or c.get("update") or c.get("notify"):
-                    win._cli = c
-                    QTimer.singleShot(0, win._run_cli_action)
+                    win._submit_cli(c)
                 if payload.get("show") or not payload.get("hidden"):
                     win.show_main()
 
