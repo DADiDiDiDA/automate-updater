@@ -1911,8 +1911,10 @@ class SettingsPage(QWidget):
             self.proxy_mode)
 
         # 自动探测的端口表：以前只在 config.json 里，界面完全看不到
+        # 顶层 proxy_ports 才是 resolve_proxy()/detect_proxy() 读的那份；
+        # 曾误读 proxy 子字典，导致界面显示默认值、退出 flush_edits 把用户自定义端口写回默认。
         self.ports_edit = QLineEdit(
-            ", ".join(str(p) for p in (pcfg.get("proxy_ports") or core.DEFAULT_PROXY_PORTS)))
+            ", ".join(str(p) for p in (self.cfg.get("proxy_ports") or core.DEFAULT_PROXY_PORTS)))
         self.ports_edit.setPlaceholderText("7890, 1080, 10809")
         self.ports_edit.setMinimumHeight(32)
         self.ports_edit.setMinimumWidth(300)

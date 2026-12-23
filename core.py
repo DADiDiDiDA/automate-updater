@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.45"
+APP_VERSION = "1.6.46"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -3367,6 +3367,8 @@ class Engine:
         rk = self._record_key(it)
         spec_type = (it.version_spec or {}).get("type")
         if ver:
+            # 备份元数据里记的是备份时的旧版本号（更新前快照），撤销还原的正是它，
+            # 因此 ver 就是当前真实版本，直接采信；不必实读，避免读到残留/损坏的探测文件。
             new_local = ver
         elif spec_type == "record":
             # 版本只能从 records.versions 读，而那里记的是「更新后的版本」，撤销后已失效；
@@ -3390,7 +3392,10 @@ class Engine:
             # 过期信息，继续留着会让下次 apply_snapshot 把它纠正回「已最新」。
             if self.records.get("versions", {}).pop(rk, None) is not None:
                 self.save_records(update_last_scan=False)
-        it.local = new_local or it.local
+        # 界面显示的本地版本必须与真实状态一致：有确定版本就显示确定值，
+        # 版本未知（撤销后无法确认）就清空 it.local，绝不清着旧版本号
+        # 却标「待确认」——那会显示成「16.0.0 + 待确认」的自相矛盾。
+        it.local = new_local
         it.state = "idle"          # 撤销完成归 idle，让行按钮恢复「更新」；不要用 done（会被显示成「已最新」禁用）
         if it.remote and new_local:
             it.status = "update" if ver_gt(it.remote, new_local) else "latest"

@@ -4,9 +4,18 @@
 
 ## 待办与下一轮入口
 
-- **待办（网络恢复后执行）**：本地提交尚未 push（`62114cc` v1.6.45、`dd4ec11`/`e88072c` backlog 及本轮实测记录），恢复网络后执行 `git push origin main`。
-- **下一轮入口**：高优先级 7 项已跑一轮（结果见下）；后续先处理 D1 修复决定与长稳 24h 回收，再按需做低优先级 8–11。
+- **待办（网络恢复后执行）**：本地提交尚未 push（`62114cc` v1.6.45、`dd4ec11`/`e88072c` backlog、实测记录，以及本轮 v1.6.46 修复提交），恢复网络后执行 `git push origin main`。
+- **下一轮入口**：高优先级 7 项已跑一轮（结果见下）；D1 与 O1 已于 v1.6.46 修复并回归（见下方 v1.6.46 记录），长稳 24h 到期后回收判定，再按需做低优先级 8–11。
 - **记录原则**：实测结论必须来自真实执行，未跑的项目保持未验证状态，不编造结论；遇到阻塞直接上报。
+
+## v1.6.46 修复与回归（2026-12-24）
+
+| 项 | 判定 | 关键证据 / 说明 |
+| --- | --- | --- |
+| D1 修复（proxy_ports 读取位置） | **通过** | `SettingsPage` 输入框改读顶层 `cfg["proxy_ports"]`；回归 7/7：初始显示、flush_edits 不覆盖、编辑写回、落盘保留、空 proxy 子字典均正确（`verify_v1646/regress_d1.py`） |
+| O1 修复（撤销后 local 显示矛盾） | **通过** | 版本未知时清空 `it.local`（不再残留 16.0.0），界面 unknown 分支不显示远端版本；回归 20/20：record/json 四场景撤销、records 纠正、快照一致、ProgramRow 显示无矛盾（`verify_v1646/regress_o1.py`） |
+| 版本与部署 | **完成** | `core.py` 1.6.45 → **1.6.46**；PyInstaller 打包（70,171,943 B），旧实例已中断、旧 exe 已删除、新 exe 覆盖至 `D:\玩机工具\更新\AutomateUpdater.exe`，以 `--tray` 运行，无 crash.log |
+| 长稳 T7 | **进行中（不判定）** | 未到 24h 观察窗口，本轮不写通过；2026-12-25 00:39 后读取 `metrics.csv` 判定 |
 
 ## 本轮补测结果（2026-12-24，v1.6.45）
 
@@ -22,19 +31,21 @@
 
 ## 本轮发现（待确认是否修复）
 
-### D1（真实缺陷，预存于 v1.6.45）：自定义 `proxy_ports` 在正常退出/升级时被默认端口表覆盖
+### D1（真实缺陷，预存于 v1.6.45）：自定义 `proxy_ports` 在正常退出/升级时被默认端口表覆盖 — **[已修复 v1.6.46]**
 
 - **最小复现**：单层 `config.json` 写入 `"proxy_ports": [7890, 9999]`（其余配置正常）；运行 v1.6.45 exe `--tray --notify --quit-after`；退出后查看 `config.user.json` / `config.json`，`proxy_ports` 变为默认 10 个端口（`7890, 7891, 1080, ..., 10801`），自定义的 `9999` 丢失。
 - **根因**：`pages.py` 的 `SettingsPage` 初始化代理端口输入框时读取 `pcfg.get("proxy_ports")`（`pcfg` 是 `self.cfg["proxy"]` 子字典），而该键实际是顶层 `cfg["proxy_ports"]`；界面因此显示默认端口。退出时 `_shutdown` → `flush_edits()` → `_commit_proxy()` 把界面文本写回 `cfg["proxy_ports"]`，覆盖用户值。
 - **影响**：任何用户自定义的自动探测代理端口列表，在正常关闭（含升级后首次退出）时静默丢失；设置页也显示错误端口。
-- **证据**：`verify_v1645/evidence/t4_upgrade.txt`（合并后 `proxy_ports` 变为默认表）。
-- **修复建议（未实施，待确认）**：`pages.py` 初始化处改用 `self.cfg.get("proxy_ports")`；修复需发新版本并重跑该项。
+- **证据（修复前）**：`verify_v1645/evidence/t4_upgrade.txt`（合并后 `proxy_ports` 变为默认表）。
+- **修复（v1.6.46）**：`pages.py` 初始化处改用 `self.cfg.get("proxy_ports")`；回归 7/7 通过（`verify_v1646/regress_d1.py`）。
 - **证据等级**：实测确认（真实 exe + 真实配置文件，非模拟）。
 
-### O1（观察项，低严重度）：撤销后版本未知时界面仍显示旧 local 版本号
+### O1（观察项，低严重度）：撤销后版本未知时界面仍显示旧 local 版本号 — **[已处理 v1.6.46]**
 
-- 撤销 C 程序后状态为 `unknown`、`records.versions` 已清、快照 detail 正确提示“无法确认当前版本，请重新检查”，但 `it.local` 保留撤销前的 `16.0.0`，界面右侧显示 `16.0.0` 与“待确认”徽章并存（实际文件已还原为 14.1.0）。状态未被误标 `latest`，不阻塞撤销结论；是否清理显示待确认。
-- **证据**：`verify_v1645/evidence/t6_undo.txt`、`shots/t6_restart.png`。**证据等级**：实测确认。
+- 撤销 C 程序后状态为 `unknown`、`records.versions` 已清、快照 detail 正确提示“无法确认当前版本，请重新检查”，但 `it.local` 保留撤销前的 `16.0.0`，界面右侧显示 `16.0.0` 与“待确认”徽章并存（实际文件已还原为 14.1.0）。状态未被误标 `latest`，不阻塞撤销结论。
+- **证据（修复前）**：`verify_v1645/evidence/t6_undo.txt`、`shots/t6_restart.png`。
+- **修复（v1.6.46）**：① 数据层 `_undo_update_locked` 版本未知时清空 `it.local`（`it.local = new_local`），不再保留撤销前旧值；② 界面层 `ProgramRow` 的 unknown 分支不再把远端版本号显示为本地版本。回归 20/20 通过（`verify_v1646/regress_o1.py`），覆盖 record/json 四场景、records 纠正、快照一致与 ProgramRow 显示。
+- **证据等级**：实测确认 + 隔离回归。
 
 ## 高优先级（真实端到端 / 高风险路径）
 
@@ -51,20 +62,21 @@
 3. **CLI 计划任务多指令** — `[通过 2026-12-24]`
    - 本轮：真实 exe 常驻 + 3 个转发进程，事件顺序 `scan → scan → updated → scan → scan`，转发带 `--quit-after` 不误退常驻；参数不串、FIFO 不并发。
 
-4. **配置分层真实升级** — `[失败 2026-12-24：D1]`
+4. **配置分层真实升级** — `[失败 2026-12-24：D1]` → **`[D1 已修复 2026-12-24 v1.6.46]`**
    - 本轮：旧单层 `config.json`（version=4）→ 分层迁移、保留项/新默认/删除不复活全部通过；`proxy_ports` 被重置为 D1。
+   - 修复后：v1.6.46 已改读顶层 `proxy_ports`，隔离回归 7/7 通过；待下次真实升级回归以关闭该项。
 
 5. **四种安装模式真实程序** — `[通过 2026-12-24]`
    - 本轮：真实 ripgrep 包分别跑 clean/overwrite/wipe/incremental；`incremental` 更新前后路径集合为超集（从未删除）；`clean` 只保留第一层命中目录；锚点错误中止且目录未动；overwrite 冲突失败自动回滚且不写 records。
 
-6. **真实撤销** — `[通过 2026-12-24；观察项 O1]`
+6. **真实撤销** — `[通过 2026-12-24；观察项 O1 已处理 v1.6.46]`
    - 本轮：真实更新 3 个程序（含同名不同根）后经真实 UndoWorker 链路撤销；文件恢复、备份不串、records 纠正、快照刷新、重启不回弹；缺元数据时标 unknown。
-   - 备注：修复了 t6 中 `it.local` 旧值显示观察项 O1（不影响未知判定）。
+   - 修复：v1.6.46 清空 unknown 时的旧 `it.local` 且界面不显示远端版本，隔离回归 20/20 通过（`verify_v1646/regress_o1.py`）。
 
-7. **长稳** — `[进行中：2026-12-24 00:39 启动，24h 后再判定]`
+7. **长稳** — `[进行中：2026-12-24 00:39 启动，24h 后再判定]` **（v1.6.46 收口时仍未到期，不写通过）**
    - 托盘常驻 24 小时以上，跨睡眠/唤醒与多次定时扫描、跨天 `daily_bootstrap`。
    - 验收：内存/句柄无持续增长、无线程泄漏、无 `crash.log` 新增、定时器不漂移、UI 无卡顿。
-   - **长稳进行中**：隔离源码实例 `verify_v1645/envs/t7/run`（独立 APP_ID，不干扰真实 exe），采样器 `envs/t7/monitor/monitor_metrics.py`（纯 ctypes，60s 一次），启动 2026-12-24 00:39，app PID 15780 / 采样 PID 17020；输出 `envs/t7/evidence/metrics.csv`、`latest.json`。停止方式：创建 `envs/t7/STOP` 文件或结束后终止两 PID；回收后按 24h 曲线判定，当前不写通过。
+   - **长稳进行中**：隔离源码实例 `verify_v1645/envs/t7/run`（独立 APP_ID，不干扰真实 exe），采样器 `envs/t7/monitor/monitor_metrics.py`（纯 ctypes，60s 一次），启动 2026-12-24 00:39，app PID 15780 / 采样 PID 17020；输出 `envs/t7/evidence/metrics.csv`、`latest.json`。停止方式：创建 `envs/t7/STOP` 文件或结束后终止两 PID；回收后按 24h 曲线判定，当前不写通过。下次判定窗口：2026-12-25 00:39 之后。
 
 ## 低优先级（回归补充 / 体验与边界）
 

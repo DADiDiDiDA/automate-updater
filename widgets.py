@@ -1120,7 +1120,12 @@ class ProgramRow(QFrame):
             else:
                 self.ver_lbl.setText("")
         else:
-            if it.status == "update" and it.local and it.remote:
+            if it.status == "unknown":
+                # 版本未知：不能把远端版本号当成本地版本显示（会误读成「16.0.0 是当前版本」），
+                # 本地能读出的值可以如实展示，读不出就留给徽章「待确认」表达
+                self.ver_lbl.setText(
+                    f"<span style='color:{p.text_muted}'>{it.local}</span>" if it.local else "")
+            elif it.status == "update" and it.local and it.remote:
                 self.ver_lbl.setText(
                     f"<span style='color:{p.text_muted}'>{it.local}</span>"
                     f"<span style='color:{p.text_muted}'>&nbsp;→&nbsp;</span>"
