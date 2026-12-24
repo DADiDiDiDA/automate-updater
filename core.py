@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.48"
+APP_VERSION = "1.6.49"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -164,6 +164,9 @@ BUILTIN_PROGRAMS = [
      "repo": "OneDragon-Anything/OneDragon-ScriptChainer",
      "asset_regex": r"OneDragon-ScriptChainer-v.*\.zip$", "anchor": "OneDragon ScriptChainer.exe",
      "version": {"type": "record"}},
+    {"name": "BetterPetitPlanet", "match": "BetterPetitPlanet", "repo": "Sonder9999/better-petit-planet",
+     "asset_regex": r"BetterPetitPlanet-v.*-win-x64\.zip$", "anchor": "BetterPetitPlanet.exe",
+     "version": {"type": "exe", "file": "BetterPetitPlanet.exe", "subdir": "app"}},
 ]
 
 # 嗅探仓库时应当忽略的常见无关链接
@@ -2018,6 +2021,7 @@ class Item:
     asset_options: list = field(default_factory=list)   # 多候选时给弹窗用的清单
     download_url: str = ""
     anchor: str = ""
+    subdir: str = ""             # 版本文件/锚点所在子目录（如 launcher/app 分离程序的 "app"）；探测、更新都在该子目录内进行
     preserve: list = field(default_factory=list)
     version_spec: dict = field(default_factory=dict)
     state: str = "idle"            # idle | queued | running | done | failed
@@ -2466,6 +2470,9 @@ class Engine:
                 it = Item(key="release:" + cand, name=name, kind="release", path=cand,
                           repo=(spec or {}).get("repo") or "",
                           anchor=(spec or {}).get("anchor") or guess_anchor(cand),
+                          subdir=(spec or {}).get("subdir")
+                                 or ((spec or {}).get("version") or {}).get("subdir")
+                                 or "",
                           preserve=self.preserve_for(name, spec or {}),
                           version_spec=(spec or {}).get("version") or guess_version_spec(cand),
                           asset_regex=(spec or {}).get("asset_regex") or "",
@@ -2476,6 +2483,18 @@ class Engine:
                 if not it.repo:
                     it.status = "unbound"
                     it.detail = "未识别到 GitHub 仓库，可在「程序」里手动绑定"
+                # launcher/app 自动识别：用户自定义/内置 spec 没写 subdir、但根目录的
+                # anchor 在常见子目录里存在时（如 BetterPetitPlanet 的 app\Main.exe），
+                # 自动把探测目录指向子目录——这样用户旧配置也无脑吃到修复，
+                # 扫描读到的是主程序版本而非 launcher 的旧版本号。
+                if not it.subdir and it.anchor:
+                    sub = _auto_subdir(cand, it.anchor)
+                    if sub:
+                        it.subdir = sub
+                        vs = it.version_spec or {}
+                        if vs.get("type") == "exe" and not vs.get("subdir"):
+                            vs["subdir"] = sub
+                            it.version_spec = vs
                 it.mode = self.install_mode_for(name)
                 it.mode_over = bool(self._user_map("install_mode_map").get(name.lower()))
                 items.append(it)
@@ -2619,8 +2638,9 @@ class Engine:
         repo = sniff_repo(path)
         if not repo:
             return {}
+        anchor, vspec = _guess_with_subdir(path)
         return {"name": os.path.basename(path), "match": os.path.basename(path), "repo": repo,
-                "anchor": guess_anchor(path), "version": guess_version_spec(path)}
+                "anchor": anchor, "version": vspec}
 
     # ---------- 扫描单个对象 ----------
     def scan_item(self, it: Item) -> Item:
@@ -2825,17 +2845,23 @@ class Engine:
             it.download_url = str(asset.get("browser_download_url") or "")
         # 版本判定的唯一权威是「实读」：标记与记录都只是声明，声明与事实不符就让位。
         # 仅对有独立事实源的探测（json/regex/exe 读文件）适用；record 型的「实读」
-        # 就是 records 自身（循环来源），沿用旧的「记录比标记新才判过期」规则。
-        # 实读成功时做两个自愈：
-        #   1. 标记 ≠ 实读（程序被自身更新器/外部工具更新过，不写我们的记录）
-        #      → 标记已过期，清掉。旧逻辑只看「记录比标记新」，外部更新的场景
-        #        记录为空，标记就永远残留（实测 auto-mas 5.9.0 残留至今）。
-        #   2. 记录 ≠ 实读（外部更新残留旧条目 / 安装包内版本文件与 tag 不一致）
-        #      → 以实读回写，否则 apply_snapshot 会拿旧记录把界面纠回「待更新」。
-        # 实读失败时才用声明兜底：标记（用户对「读不到版本」的程序补的值）→ 记录。
+        # 就是 records 自身（循环来源），沿用旧的「记录比标记新才判过期」规则——
+        # 例外：record 型程序若在子目录（launcher/app 分离的 app\ 主程序附近）存在
+        # 可实读的版本文件，则视为该程序具备独立事实源，按普通规则处理（B2：外部更新
+        # 后标记不再残留，因为能以实际版本判定）。
         rk = self._record_key(it)
         recorded = str(self.records["versions"].get(rk, "") or "").strip()
         mv = self.manual_version(it.name)
+        if (it.version_spec or {}).get("type") == "record" and not it.subdir:
+            # B2：仅在子目录里找可实读的版本（如 app\ 下的 exe/json）；找到则升级为实读。
+            for cand in _subdir_candidates(it.path):
+                found = _detect_file_version(os.path.join(it.path, cand))
+                if found:
+                    fname, vspec = found
+                    vspec["subdir"] = cand
+                    it.version_spec = vspec
+                    it.subdir = cand
+                    break
         it.local = read_local_version(it.path, it.version_spec, it.name, self.records,
                                       record_key=rk)
         if (it.version_spec or {}).get("type") == "record":
@@ -3242,12 +3268,27 @@ class Engine:
                 it.state, it.status = "failed", "error"
                 it.detail = "解压失败（7z 需要 py7zr 或已安装 7-Zip）"
                 return it
-            src_root = locate_root(ex, it.anchor)
-            # 锚点必验：找不到预期的锚点（exe/interface.json）就中止，绝不清空原程序再装错误内容
-            if it.anchor and not os.path.exists(os.path.join(src_root, it.anchor)):
-                it.state, it.status = "failed", "error"
-                it.detail = f"解压包内未找到预期锚点「{it.anchor}」，已中止（资产可能选错）"
-                return it
+            # subdir 场景：先剥壳到包根（不能用 anchor 定位——那会钻进子目录，把 app\
+            # 的内容误当整个包覆盖到程序根）；锚点验证兼容两种结构：子目录里有 → 按
+            # subdir 程序处理（整体覆盖保持 launcher 结构）；只在根目录有 → 判定实际
+            # 包是普通单层结构，取消 subdir；两处都没有 → 中止，绝不清空原程序。
+            if it.subdir and it.anchor:
+                src_root = locate_root(ex, "")
+                if os.path.exists(os.path.join(src_root, it.subdir, it.anchor)):
+                    pass
+                elif os.path.exists(os.path.join(src_root, it.anchor)):
+                    it.subdir = ""
+                else:
+                    it.state, it.status = "failed", "error"
+                    it.detail = f"解压包内未找到预期锚点「{it.anchor}」，已中止（资产可能选错）"
+                    return it
+            else:
+                src_root = locate_root(ex, it.anchor)
+                # 锚点必验：找不到预期的锚点（exe/interface.json）就中止，绝不清空原程序再装错误内容
+                if it.anchor and not os.path.exists(os.path.join(src_root, it.anchor)):
+                    it.state, it.status = "failed", "error"
+                    it.detail = f"解压包内未找到预期锚点「{it.anchor}」，已中止（资产可能选错）"
+                    return it
 
             pr(0.72, "备份中")
             if self.cfg.get("backup", {}).get("enabled", True):
@@ -3661,6 +3702,90 @@ def guess_anchor(path: str) -> str:
     return os.path.basename(exes[0]) if exes else ""
 
 
+def _subdir_candidates(path: str) -> list:
+    """launcher/app 分离结构常用的子目录名（按优先级）。仅当这些目录确实存在时返回。"""
+    out = []
+    for cand in ("app", "bin", "launcher", "src"):
+        p = os.path.join(path, cand)
+        if os.path.isdir(p):
+            out.append(cand)
+    return out
+
+
+def _detect_file_version(subdir_path: str) -> tuple[str, dict] | None:
+    """在子目录里找可实读的版本文件：返回 (文件名, version_spec) 或 None。
+
+    B2 用：record 型程序（无独立版本源）可能在子目录里其实有版本文件
+    （如 launcher/app 分离的 app\\Main.exe），找到后该程序就有了「独立事实源」，
+    可以按普通程序规则做标记清除与记录回写，不再残留外部更新后的旧标记。
+    找不到 → None（保持 record 型旧规则）。
+    """
+    if not os.path.isdir(subdir_path):
+        return None
+    if os.path.exists(os.path.join(subdir_path, "interface.json")):
+        return "interface.json", {"type": "json", "file": "interface.json", "key": "version"}
+    for fn, rx in (("version.txt", r"[0-9]+(?:\.[0-9]+)+"),
+                   ("version.json", None),
+                   ("updateInfo.txt", r"version\s*=\s*['\"]?([0-9.]+)")):
+        if os.path.exists(os.path.join(subdir_path, fn)):
+            if fn.endswith(".json"):
+                return fn, {"type": "json", "file": fn, "key": "version"}
+            return fn, {"type": "regex", "file": fn, "regex": rx}
+    exes = sorted(glob.glob(os.path.join(subdir_path, "*.exe")),
+                  key=lambda p: os.path.getsize(p), reverse=True)
+    exes = [e for e in exes if not re.search(r"(update|uninst|setup)", os.path.basename(e), re.I)]
+    if exes:
+        return os.path.basename(exes[0]), {"type": "exe", "file": os.path.basename(exes[0])}
+    return None
+
+
+def _auto_subdir(path: str, anchor: str) -> str:
+    """探测子目录：根目录的 anchor 找不到，而某个常见子目录里有同名 anchor → 用该子目录。
+
+    覆盖 launcher/app（如 BetterPetitPlanet：根 launcher 0.7.1 + app\\主程序 0.7.2）两类结构：
+    根目录发现明显的 launcher（自身带 updater）时，主动去 app 等子目录找同名的“主程序”。
+    返回子目录名或 ""。调用方应保证 anchor 非空。
+    """
+    if not anchor:
+        return ""
+    for cand in _subdir_candidates(path):
+        if os.path.exists(os.path.join(path, cand, anchor)):
+            return cand
+    return ""
+
+
+def _guess_with_subdir(path: str) -> tuple[str, dict]:
+    """返回 (anchor, version_spec)。自动识别 launcher/app 分离（如 BetterPetitPlanet）。
+
+    规则：根目录有 exe 锚点时，若：
+      1) 根目录存在"自带更新器迹象"（update/updater 字样 exe），且
+      2) 某个常见子目录（app/bin）里存在同名 exe
+    则认为这是 launcher/app 分离 → 锚点与版本都指向子目录主程序。
+    否则按原逻辑返回根目录探测结果。
+    """
+    a_guess = guess_anchor(path)
+    if not a_guess:
+        return "", guess_version_spec(path)
+    root_exe = os.path.basename(a_guess).lower()
+    if not root_exe.endswith(".exe"):
+        return a_guess, guess_version_spec(path)
+    # 明显 launcher 迹象：根目录存在 update/updater 字样 exe
+    try:
+        names = os.listdir(path)
+    except OSError:
+        names = []
+    has_updater = any(re.search(r"(update|updater)", n, re.I) for n in names)
+    if not has_updater:
+        return a_guess, guess_version_spec(path)
+    # 在常见子目录里找同名的"主程序"
+    for cand in _subdir_candidates(path):
+        p = os.path.join(path, cand, a_guess)
+        if os.path.exists(p):
+            v = {"type": "exe", "file": a_guess, "subdir": cand}
+            return a_guess, v
+    return a_guess, guess_version_spec(path)
+
+
 def guess_version_spec(path: str) -> dict:
     if os.path.exists(os.path.join(path, "interface.json")):
         return {"type": "json", "file": "interface.json", "key": "version"}
@@ -3682,19 +3807,23 @@ def guess_version_spec(path: str) -> dict:
 def read_local_version(target: str, spec: dict, name: str, records: dict, record_key: str = "") -> str:
     spec = spec or {}
     t = spec.get("type")
+    # subdir 支持：版本文件在子目录（如 launcher/app 分离程序的 app\ 主程序）。
+    # 说明：subdir 已是「探测目录」，实际读取的 target 就是 target/subdir。
+    sub = str(spec.get("subdir") or "").strip().strip("/\\")
+    tgt = os.path.join(target, sub) if sub else target
     try:
         if t == "json":
-            with open(os.path.join(target, spec["file"]), encoding="utf-8-sig") as f:
+            with open(os.path.join(tgt, spec["file"]), encoding="utf-8-sig") as f:
                 data = json.load(f)
             return str(data.get(spec.get("key", "version")) or "")
         if t == "regex":
-            with open(os.path.join(target, spec["file"]), encoding="utf-8", errors="ignore") as f:
+            with open(os.path.join(tgt, spec["file"]), encoding="utf-8", errors="ignore") as f:
                 m = re.search(spec["regex"], f.read())
             if not m:
                 return ""
             return (m.group(1) if m.groups() else m.group(0)).strip()
         if t == "exe":
-            p = os.path.join(target, spec.get("file", ""))
+            p = os.path.join(tgt, spec.get("file", ""))
             if not os.path.exists(p):
                 return ""
             # 路径经环境变量传给 PowerShell，绝不用双引号拼进 -Command：

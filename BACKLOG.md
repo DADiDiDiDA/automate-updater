@@ -4,9 +4,17 @@
 
 ## 待办与下一轮入口
 
-- **待办（网络恢复后执行）**：`db923db` + `11add1d`（v1.6.48）共 2 个提交尚未 push。2026-12-24 08:43 曾成功 push 过 v1.6.47（`0b837de`，此前积压 6 个提交全清）；08:55 与 11:38 两次尝试 push v1.6.48 均网络错误（SSL unexpected eof / CONNECT tunnel 502），网络波动待重试。
-- **下一轮入口**：高优先级 7 项已跑一轮（结果见下）；D1 与 O1 已于 v1.6.46 修复并回归（见下方 v1.6.46 记录）；长稳 T7 因系统每日重启无法完成 24h 连续观察，按环境限制收口（见下）；再按需做低优先级 8–11。
+- **push 已清零（2026-12-24 11:5x）**：网络恢复后 `git push origin main` 成功（`0b837de..db3edfe`，含 v1.6.48 `db923db` + 待办 `11add1d` + T7 收口 `db3edfe` 共 3 个提交），本地与远程同步。
+- **下一轮入口**：高优先级 7 项已跑一轮（结果见下）；D1 与 O1 已于 v1.6.46 修复并回归；长稳 T7 因系统每日重启按环境限制收口（不写通过）；B1（launcher/app 分离探测）与 B2（record 型外部更新标记残留）已于 v1.6.49 修复并回归（见下方 v1.6.49 记录）；再按需做低优先级 8–11。
 - **记录原则**：实测结论必须来自真实执行，未跑的项目保持未验证状态，不编造结论；遇到阻塞直接上报。
+
+## v1.6.49 修复与回归（2026-12-24）
+
+| 项 | 判定 | 关键证据 / 说明 |
+| --- | --- | --- |
+| B1 修复（launcher/app 分离探测） | **通过** | 新增 `version_spec.subdir`：探测/实读/anchor 验证进子目录找主程序。三处接入（自动识别 launcher/app、collect 自动补 subdir、更新链路剥壳到包根）。实测 BPP 实读 0.7.2.0（app 主程序）而非 0.7.1.0（根 launcher）；回归 14/14（`verify_v1646/regress_subdir.py`，证据 `evidence/regress_subdir.txt`）。内置 BUILTIN_PROGRAMS 加 BetterPetitPlanet 定义 |
+| B2 修复（record 型外部更新标记残留） | **通过** | record 型扫描前先探测常见子目录：子目录有可实读版本文件（interface.json/version.txt/exe 等）→ 升级为实读（标记清除 + 记录回写走普通规则）；子目录也无 → 保持 record 旧规则。隔离回归 S4/S5 验证两分支 |
+| 版本与部署 | **完成** | `core.py` 1.6.48 → **1.6.49**；PyInstaller 打包（70,177,262 B）；旧实例 7196/11236 已中断、旧 exe 已删除、新 exe 覆盖至 `D:\玩机工具\更新\AutomateUpdater.exe`，以 `--tray` 运行（PID 21352/16584），无 crash.log；build/dist/\_\_pycache\_\_ 与测试脚本已清理 |
 
 ## v1.6.46 修复与回归（2026-12-24）
 
@@ -89,20 +97,23 @@
 
 ## 已知边界（不修代码，用户须知）
 
-### B1：launcher/app 分层结构的程序（探测路径与实际主程序分离）
+### B1：launcher/app 分层结构的程序（探测路径与实际主程序分离）— **[已修复 v1.6.49]**
 
 - **现象**：BetterPetitPlanet 类程序是「根目录 launcher exe（旧版本号）+ `app\` 子目录主程序（新版本号）」结构。若探测/anchor 指向根 launcher，实读永远是旧版本号，扫描持续显示「实读旧版 → 远端新版 待更新」；通过本更新器装了也没用（装到根目录层，与其自带更新器的 `app\` 结构冲突）。
 - **v1.6.47 修复后的行为**：records 会以实读（launcher 版本）回写，状态判定正确（确实提示待更新），但**这是配置问题不是判定 bug**——探测读的就是 launcher，不是主程序。
-- **用户选择（二选一）**：
-  1. 把该程序的探测/anchor 改指到实际主程序（如 `app\BetterPetitPlanet.exe`）；
-  2. 这个程序交给它自带的更新器，在本更新器里把它**排除**（右键「排除此程序」），避免反复无效更新。
-- **证据**：`verify_v1646/evidence/repro_mark.txt`（BPP 案例：根 launcher 0.7.1.0 / app 主程序 0.7.2.0）。
+- **v1.6.49 代码修复（subdir 探测）**：新增 `version_spec.subdir`——探测/实读/anchor 验证都进子目录（如 `app\`）找主程序。三处接入：
+  1. `_guess_with_subdir()` 自动识别 launcher/app 分离（根目录有 update/updater 字样 exe 且常见子目录 app/bin 存在同名主程序 → 探测指向子目录）；
+  2. `collect()` 兼容用户自定义 spec（未写 subdir 时自动补，用户旧配置无脑吃到修复）；
+  3. `_update_release()` 更新链路：先剥壳到包根（不钻进子目录），锚点验证兼容子目录/根两种结构，整体覆盖保持 launcher 结构。
+- **实测**：BPP 修复后实读 `0.7.2.0`（app 主程序）而非 0.7.1.0（根 launcher）；回归 14/14（`verify_v1646/regress_subdir.py`，证据 `evidence/regress_subdir.txt`）。内置 BUILTIN_PROGRAMS 已加 BetterPetitPlanet 定义（repo、anchor、version+subdir、asset_regex）。
+- **旧处置（用户手动）不再需要**：现在扫描自动读主程序版本，不再持续误报待更新。
 
-### B2：record 型探测的外部更新边界
+### B2：record 型探测的外部更新边界 — **[已修复 v1.6.49]**
 
 - **现象**：`version_spec.type == "record"` 的程序（版本只能从 records 读，无独立事实源）被外部更新后，旧手动标记仍会残留——扫描时无法用「实读 vs 标记」判定过期，因为实读来源就是 records 自身。
-- **影响**：低频（record 型多用于确实读不到版本文件的程序）；旧标记与新 records 冲突时沿用「记录比标记新才清除」规则，多数情况能自愈；外部更新且记录为空时标记保留（用户可手动重标）。
-- **处置**：已知边界，不阻塞。后续若做「启动时实读一遍全部 record 型程序目录」可关闭，暂无计划。
+- **v1.6.49 修复**：record 型程序在扫描前先探测常见子目录（app/bin/launcher/src）——子目录存在可实读版本文件（interface.json / version.txt / exe 等）则升级为实读（标记清除 + 记录回写走普通规则）；子目录也无版本文件才保持 record 旧规则（防误清用户为外部更新补的正确标记）。
+- **实测**：隔离回归 S4/S5 验证升级与保留两分支（`evidence/regress_subdir.txt`）。
+- **影响**：此前需要用户手动重标的低频场景，若程序子目录有版本文件即自动自愈。
 
 ## 本轮环境说明
 
