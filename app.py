@@ -1799,7 +1799,9 @@ class MainWindow(QWidget):
         if it.kind == "git":
             self.toast.show_text("Git 仓库按提交号比对，不需要手动标记版本", ok=False)
             return
-        cur = self.engine.manual_version(it.name) or it.local
+        # 预填以实际值优先：实读版本是事实，旧标记只是「读不到版本」时的补充声明；
+        # 程序被外部更新后旧标记已过期（扫描时会自动清除），这里先展示真实版本。
+        cur = it.local or self.engine.manual_version(it.name)
         dlg = VersionDialog(self, it.name, cur, it.remote)
         if not dlg.exec():
             return

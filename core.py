@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.46"
+APP_VERSION = "1.6.47"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -2823,17 +2823,35 @@ class Engine:
             it.asset_size = asset_size(asset)
             it.asset_digest = str(asset.get("digest") or "").strip() or ""
             it.download_url = str(asset.get("browser_download_url") or "")
-        # 手动标记是「用户声明的本地版本」。本程序更新成功后会把新版本写进
-        # records.versions，但旧标记仍留在 config 里；若继续优先用标记，重启后
-        # 刚装好的新版又会被判成「待更新」。所以记录版本比标记新时认定标记已过期：
-        # 以记录为准并清掉它，同时也自愈旧版本留下的存量状态（无需用户重新标记）。
-        recorded = str(self.records["versions"].get(self._record_key(it), "") or "").strip()
+        # 版本判定的唯一权威是「实读」：标记与记录都只是声明，声明与事实不符就让位。
+        # 仅对有独立事实源的探测（json/regex/exe 读文件）适用；record 型的「实读」
+        # 就是 records 自身（循环来源），沿用旧的「记录比标记新才判过期」规则。
+        # 实读成功时做两个自愈：
+        #   1. 标记 ≠ 实读（程序被自身更新器/外部工具更新过，不写我们的记录）
+        #      → 标记已过期，清掉。旧逻辑只看「记录比标记新」，外部更新的场景
+        #        记录为空，标记就永远残留（实测 auto-mas 5.9.0 残留至今）。
+        #   2. 记录 ≠ 实读（外部更新残留旧条目 / 安装包内版本文件与 tag 不一致）
+        #      → 以实读回写，否则 apply_snapshot 会拿旧记录把界面纠回「待更新」。
+        # 实读失败时才用声明兜底：标记（用户对「读不到版本」的程序补的值）→ 记录。
+        rk = self._record_key(it)
+        recorded = str(self.records["versions"].get(rk, "") or "").strip()
         mv = self.manual_version(it.name)
-        if mv and recorded and ver_gt(recorded, mv):
-            self.set_manual_version(it.name, "")
-            mv = ""
         it.local = read_local_version(it.path, it.version_spec, it.name, self.records,
-                                      record_key=self._record_key(it))
+                                      record_key=rk)
+        if (it.version_spec or {}).get("type") == "record":
+            if mv and recorded and ver_gt(recorded, mv):
+                self.set_manual_version(it.name, "")
+                mv = ""
+        elif it.local:
+            if mv and mv != it.local:
+                self.set_manual_version(it.name, "")
+                mv = ""
+            if recorded != it.local:
+                # 条目缺失（外部更新从未写过）或与实读不符（旧条目过期）：一律以实读
+                # 回写。records 有条目后 apply_snapshot 的快照纠错链才能生效，
+                # 重启后不会又按旧快照误报「待更新」。
+                self.records["versions"][rk] = it.local
+                self.save_records(update_last_scan=False)
         it.local_manual = False
         if not it.local:
             if mv:
