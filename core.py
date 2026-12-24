@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.47"
+APP_VERSION = "1.6.48"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -2886,6 +2886,12 @@ class Engine:
         if ver_gt(tag, it.local):
             it.status = "update"
             it.detail = f"{it.local} → {tag}{mark}"
+        elif ver_gt(it.local, tag):
+            # 本地比远端最新发布还新（预发布/自编译/外部装了新版）：
+            # 绝不能写成「X（最新 Y）」——用户会误读成当前版本就是 Y。
+            it.status = "latest"
+            it.detail = (f"{it.local} 已比最新发布 {tag} 新"
+                         f"（远端未提供此版本的更新）{mark}")
         else:
             it.status = "latest"
             it.detail = f"{it.local}（最新 {tag}）{mark}"
