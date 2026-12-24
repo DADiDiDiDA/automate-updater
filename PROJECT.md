@@ -1,9 +1,162 @@
+# 自动化更新器（AutomateUpdater）· AI 接手须知与项目地图
+
+> 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
+> 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)，实测待办与边界见 [BACKLOG.md](BACKLOG.md)。
+> 代码事实核对基线：`core.py:45 APP_VERSION = "1.6.49"`。
+> 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
+> 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
+
+---
+
+## 1. 30 秒看懂
+
+| 问题 | 答案 |
+| --- | --- |
+| 解决什么 | 批量扫描本机「从 GitHub 下载的绿色版程序」（git 仓库 + Release 压缩包两类来源），比对版本、下载校验、备份后覆盖、失败回滚；自动代理探测、镜像测速、社区节点同步、断点续传、托盘常驻与计划任务 CLI |
+| 不做什么 | 不做游戏日常检查（姊妹项目 daily-checker）；不碰未绑定程序；不改用户文件夹名称；不安装系统级依赖；不弹控制台窗口 |
+| 入口在哪 | 应用入口 `app.py:2037 main()`；纯逻辑引擎 `core.py:2067 Engine`；UI `app.py:466 MainWindow` + `pages.py`；托盘 `tray.py:113 TrayIcon`；自启 `autostart.py` |
+| 一次检查 | `MainWindow.start_scan()` → `ScanWorker` → `Engine.daily_bootstrap()` → `Engine.scan_all()`（默认 3 并发、0.35s 错峰、仅 error 重试 2 次）→ 写 `records.json` 的 `snapshot` |
+| 一次更新 | `UpdateWorker` → `Engine._update_release()` → `download()` → `extract_archive()` → `locate_root(anchor)` → `backup_dir()` → `_install_with_retry()`（四种模式）→ 清 `manual_versions` → 写 `records.versions` → 刷新快照 |
+| 关键约束 | 下载与镜像策略返工最多，**改之前务必读 §4 与附录 §8 的不变量**；业务判定几乎都在 `core.py`，`core.py` 不 import PySide6 |
+
+## 2. 系统模型
+
+**依赖方向（单向）**：
+
+```
+app.py ──> pages.py ──> widgets.py ──> theme.py / backdrop.py
+   │             │
+   └──> core.py（纯标准库，不认识 Qt） <── pages.py 也直接调用
+```
+
+`app.py` 定义 5 个后台 `QThread` worker（`ScanWorker` / `UpdateWorker` / `UndoWorker` / `MirrorWorker` / `NodesSyncWorker`），`pages.py` 另有 2 个轻量 worker（`_DingTestWorker` / `_TokenCheckWorker`）。worker 通过 `Signal` 回主线程；`ItemListView` 用行级 signal 冒泡操作给 `MainWindow`，页面之间不互相引用。`core.py` 所有子进程带 `SILENT = {"creationflags": 0x08000000}`。
+
+**数据分层**：`default_config()`（代码默认）+ `config.user.json`（唯一权威稀疏用户层）→ `apply_config_delta()` 展开为 `config.json`（给人看/兼容老版本）；`records.json` 存版本记录、更新时间与 `snapshot` 离线快照；`config_backups/` 存写盘前备份。
+
+**启动 / 检查 / 更新流程**：
+
+```
+启动 → autostart.repair() → 单实例/CLI 参数解析
+  ├─ 带任务指令(--check/--update/--notify)：_run_cli_action()（绕过「当天已检查」闸门）
+  └─ 普通启动：_load_cached_items() 离线铺列表 → scan_pending() 决定是否 start_scan()
+        → ScanWorker: daily_bootstrap()（内置测速→sync_nodes→_probe_daily）→ scan_all()
+        → MainWindow: save_snapshot()；后台定时器按 background.interval_min 反复查版本
+更新 → _install_with_retry() 按 install_mode_for(name) 分派 → 成功清 manual_versions / 写 records / 刷新快照
+     → 任何异常回滚备份、不写 records、不标 latest
+```
+
+## 3. 模块职责表
+
+| 文件 | 层 | 职责 / 关键入口 |
+| --- | --- | --- |
+| `core.py` | 纯逻辑 | `BUILTIN_PROGRAMS`（8 款内置精确规则，含 BetterPetitPlanet `subdir`）、`default_config()` / `_normalize()` / `load_config()` `:937` / `save_config()` `:1096` / `config_delta()` `:849`；`Item` `:2001`、`Engine` `:2067`；`download()` `:1701`、`_norm_digest()` `:1865`、`http_json()` `:1605`、`http_get_official()` `:1305`、`check_github_token()` `:1404`、`sync_nodes()` `:1510`、`send_dingtalk_raw()` `:3487`；`normalize_exclude()` `:3546`、`Excludes` `:3568`、`extract_archive()` `:3972`、`locate_root()` `:4053`、`backup_dir()` `:4310`、四种覆盖函数 `:4145`–`:4223`、`cleanup_dlcache()` `:203`、`cleanup_runtime()` `:251` |
+| `app.py` | 应用 | 5 个 worker `:117`/`:159`/`:197`/`:222`/`:239`；`MainWindow` `:466`（`_apply_schedule()` `:1101`、`_run_cli_action()` `:1169`、`_shutdown()` `:1284`、`_load_cached_items()` `:1376`、`_on_update_all_done()` `:1712`）；单实例与 `main()` `:2037`、`_excepthook()` `:2206` |
+| `pages.py` | 页面 | `HomePage`、`ItemListView`（行级持有 `rows`，不是 `.list`）、`SettingsPage`、`StrategyPage`（`_NAV_ORDER = home/programs/strategy/settings`）、各 `ThemedDialog`、`_DingTestWorker` / `_TokenCheckWorker`、`_date_ord` / `_time_ord` |
+| `widgets.py` | 控件 | 与 daily-checker 同源的通用控件（`NumberStepper`、`WrapLabel`、`ThemedCombo`、`Card`、`Badge`、`ModeChip`、`StatTile`、`ElideLabel`、`ThemedMenu`、`ThemedDialog`） |
+| `theme.py` / `backdrop.py` | 主题 | 3 套皮肤 × 明暗；`tint()` / `flat()` / `scoped()`；玻璃背景实时取景 |
+| `tray.py` | 托盘 | 蓝紫渐变 + 白箭头 + 红点角标、右键菜单、悬停提示 |
+| `autostart.py` | 系统 | `HKCU\...\Run` 值名 `AutomateUpdater`；`repair()` 便携自愈 |
+| `AutomateUpdater.spec` | 构建 | PyInstaller onefile，`assets/` 与 `update.md` 打进包，`console=False` |
+| `assets/` · `tools/` | 资源 / 开发脚本 | 图标；诊断用脚本（多数被 `.gitignore` 排除） |
+
+## 4. 关键不变量（改代码前必须看）
+
+| 不变量（一句话） | 代码位置 |
+| --- | --- |
+| `config.user.json` 存在时是唯一权威，**绝不**读 `config.json` 参与加载（展开层存着旧默认值，会盖掉升级后的新默认） | `core.py:937 load_config()` |
+| 写盘顺序先用户层后展开层；写前持 `_CFG_LOCK` + pid 临时文件 + `os.replace`；外部改写过则先合并保护字段 | `core.py:1096 save_config()` |
+| `sha256` 校验必须走 `_norm_digest()` 剥 `sha256:` 前缀（GitHub `assets[].digest` 带前缀），不可识别格式跳过校验而非判失败 | `core.py:1865 _norm_digest()` / `:1883 _verify_digest()` |
+| 下载断流只看「20 秒无任何数据」，先同源 `Range` 续传最多 3 次；**绝不恢复按速度换源**（`slow_switch` 等已删） | `core.py:139 STALL_TIMEOUT` / `:1701 download()` |
+| `progress_cb` 只更新进度，不覆盖 `message`；换源时 `UpdateWorker` 用 `peak[item.key]` 保最高进度不回退 | `app.py:159 UpdateWorker` |
+| `app.py::_on_update_progress` 必须遍历 `(self.page_home.list, self.progs_list)`：只有 `HomePage` 包一层 `.list`，`ItemListView` 直接有 `rows` | `app.py`、`pages.py:146 ItemListView` |
+| 资产选择优先级固定「用户正则 > 选中文件 > 自动规则」，多候选无正则无选择 → `status="choose"` 禁止直接更新 | `core.py:2715 _scan_release()`、`pages.py` `AssetDialog` |
+| GitHub Token 只随官方 `api.github.com` 本体请求发送，且无代理或本机代理；系统环境变量代理强制绕开；镜像/社区节点/非本机代理一律不带 | `core.py:1605 http_json()` / `:1404 check_github_token()` |
+| `/releases/latest` 404 回退 `releases?per_page=20`：先找正式版，全无才取最新预发布并给所有提前 return 分支拼 `premark` | `core.py:2715 _scan_release()` |
+| `Engine.install_mode_for(name)` 是安装策略唯一取值入口（单程序覆盖 > 全局）；`incremental_over()` 绝不删除任何文件，依赖解压还原 mtime | `core.py:2550`、`core.py:4223`、`core.py:3972 extract_archive()` |
+| 解压后 `locate_root(anchor)` 必须命中 anchor，否则中止且不动原目录；任何异常回滚备份、不写 `records`、不标 `latest` | `core.py:4053`、`core.py:3191 _update_release()` |
+| 手动标记在 `config.json`，更新结果在 `records.json`：更新成功必须 `set_manual_version(it.name, "")`，扫描时还要做「记录比标记新 → 清标记」自愈；两处写配置走 `Engine._cfg_lock` | `core.py:2139 set_manual_version()`、`core.py:2715 _scan_release()` |
+| 离线快照两条路都要刷新：`apply_snapshot()` 用 `records.versions` 纠正过期快照；更新/撤销收尾 `save_snapshot()`；新增需离线还原的 `Item` 字段必须进 `SNAP_FIELDS` | `core.py:2303 SNAP_FIELDS` / `:2318 apply_snapshot()`、`app.py:1712 _on_update_all_done()` |
+| 排除项 `normalize_exclude()` 一律折叠为小写相对路径，`Excludes.hit()` 沿祖先链比前缀；不再按 basename 到处匹配；从根外起步的枚举要显式传 `excl=` | `core.py:3546` / `:3568` / `:3666` |
+| 导航按 `_NAV_ORDER`（home/programs/strategy/settings）定位，不硬编码 stack index；带任务指令的 CLI 绕开「当天已检查」闸门，忙时排队不并发，转发前去掉 `quit_after` | `app.py:35 _NAV_ORDER` / `:1169 _run_cli_action()` / `:2037 main()` |
+
+## 5. 常见坑（现象 → 原因 → 怎么避免）
+
+| 现象 | 原因 | 怎么避免 |
+| --- | --- | --- |
+| 进度到 60% 多重置、所有源都「校验失败」 | GitHub `assets[].digest` 带 `sha256:` 前缀，直接与 `hexdigest()` 比恒 False | 必须 `_norm_digest()` |
+| 更新刚装完，重启又显示「待更新」 | `manual_versions` 未清或 `records.snapshot` 未刷新，当天扫描闸门已满足不再联网 | 成功分支清标记 + 刷新快照；`apply_snapshot()` 用 `records.versions` 单向纠正 |
+| 设置「丢失」/ 被旧实例覆盖 | 旧实例退出时用过期内存覆盖新配置；展开层参与加载盖掉新默认 | 写前 mtime 保护 + 保护字段合并；`config.user.json` 唯一权威；从 `config_backups/` 恢复 |
+| 自定义 `proxy_ports` 退出时被重置 | 设置页曾从 `cfg["proxy"]["proxy_ports"]` 读，权威位置是顶层 `cfg["proxy_ports"]` | 只从顶层读写（v1.6.46 D1 修复） |
+| 撤销后版本显示矛盾 | 版本未知时残留旧 `it.local` | 清空 `it.local`，界面 unknown 分支不显示远端版本（v1.6.46 O1 修复） |
+| 备份写 manifest 时 `FileNotFoundError` | `shutil.copytree` 的 `copystat` 让新备份 mtime = 源目录 mtime，按 mtime 清理时把刚建的删掉 | `backup_dir()` 复制后 `os.utime(out, None)`，清理候选排除本次产物 |
+| 更新后某些程序一直误报旧版本 | launcher/app 分离结构，探测指向根 launcher 旧版本 | `version_spec.subdir` 指向 `app` 子目录（v1.6.49 B1） |
+| 界面正常但后台没做事 | Qt 槽异常被吞 | `_excepthook` 写 `crash.log`，提交前检查是否新增异常 |
+| 排除项写了却没生效 | 写成路径或带尾斜杠；v1.6.20 起只按填写的小写相对路径匹配 | 用 `Excludes(root, entries)` 与 `excluded_hits()` 校验，勿手写字符串前缀 |
+| 长稳 T7 无法判定 | 本机每日重启，24h 连续观察被中断 | 记为「环境限制、不写通过」，见 BACKLOG.md |
+
+## 6. 配置与状态文件
+
+便携目录 `config_dir()`（`core.py:179`）：exe 同目录可写就用旁边，否则 `%APPDATA%\AutomateUpdater`。
+
+| 文件 | 写方 / 读方 | 损坏或回落行为 |
+| --- | --- | --- |
+| `config.user.json` | `save_config()` 写稀疏用户层（唯一权威）；`load_config()` 读 | 坏 JSON → 另存 `.corrupt`、回落 `default_config()`；用户 map（`install_mode_map` / `preserve_map` / `manual_versions`）非 dict 时 `_user_map_or_set()` 置空修复 |
+| `config.json` | `save_config()` 写展开层（兼容老版本/人工查看）；加载时**不读** | 仅当 `config.user.json` 不存在时作为老安装迁移来源；坏 JSON 另存 `.corrupt` |
+| `records.json` | `Engine` 写 `versions` / `updated_at` / `last_check` / `snapshot` | 损坏副本另存 `records.json.corrupt`；启动 `apply_snapshot()` 用 `records.versions` 纠正过期快照；`SNAP_FIELDS` 白名单决定离线还原字段 |
+| `config_backups/` | `_backup_config_file()` 写 `config-*` 与 `userlayer-*` | 按分钟去重；**保留 7 天内全部 + 400 份数量兜底**（不是 20 份） |
+| `config.save.log` | `save_config()` 追加审计（时间 / pid / 关键项计数 / MERGED） | 600/200 行截断；绝不写 webhook 与密钥 |
+| `crash.log` | `_excepthook()` 写 Qt 槽异常 | 60 秒同类合并 + 600 行绝对兜底 |
+| `logs/error.log` | `core.log_error()` 写完整堆栈 | 超过 1 MB 只留最后 400 KB；`cleanup_runtime()` 按 7 天清 |
+| `dlcache/`（`*.part`） | `download()` 写，成功路径删整包 | `cleanup_dlcache(keep_days=7, max_bytes=2GB)` 启动后台清，10 分钟内刚写过的文件宽限不清 |
+
+## 7. 怎么扩展
+
+| 扩展点 | 固定接点 |
+| --- | --- |
+| 新增内置程序规则 | `core.py:BUILTIN_PROGRAMS` 加 `name` / `match` / `repo` / `asset_regex` / `anchor` / `version`（`type` 支持 json/exe/regex/record，`subdir` 用于 launcher/app 分离） |
+| 新增配置项 | `core.py:default_config()` 加默认值 + `_normalize()` 做类型/枚举校验；新增用户 map 时加进 `USER_OWNED_MAPS`；需要离线还原的 `Item` 字段加进 `Engine.SNAP_FIELDS` |
+| 新增安装模式 | `INSTALL_MODES` / `INSTALL_MODE_LABELS` / `INSTALL_MODE_SHORT` + `_install_with_retry()` 分支 + `StrategyPage._sync_mode_desc()` 文案 |
+| 新增页面 / 导航 | `app.py:_NAV_ORDER` 与 `_NAV_TITLES` + `MainWindow` 内 `QStackedWidget` + `pages.py` 页面类；所有定位按 key，不按索引 |
+| 新增通知渠道 | `default_config()` 对应段 + `MainWindow` 通知分派；钉钉口径见 `send_dingtalk_raw()`（仅认 `errcode == 0`，非 JSON 返回 False） |
+| 新增随包资源 | `AutomateUpdater.spec` 的 `datas` + `resource_path()` 读取（源码运行与打包运行都要能读） |
+
+## 8. 怎么验证
+
+```powershell
+pip install PySide6 pillow py7zr pyinstaller
+python app.py                       # 直接运行
+python app.py --tray                # 后台静默启动（开机自启用这个）
+python -m PyInstaller AutomateUpdater.spec --noconfirm --clean
+```
+
+- 回归脚本惯例：放 `_test/`（不入库），命名 `verify_au_v<版本>.py`；核心逻辑优先纯 Python 断言，UI 改动补离屏 `MainWindow` 冒烟（`win._save_cfg` 打 no-op，避免写真实配置）。截图前改 `core.APP_ID` 防撞单实例。
+- 提交前确认：`config.json` / `config.user.json` / `records.json` 未入库、无真实凭证、版本号与 `core.APP_VERSION` 一致、`crash.log` 无新增异常。
+- 真机已验证路径（见 BACKLOG.md）：真实端到端更新（ripgrep 14.1.0→16.0.0）、真实网络异常（502/404/429/错误页/Token 401/Content-Length 不符）、CLI 计划任务 FIFO 排队、四种安装模式、真实撤销、B1/B2/D1/O1 修复回归。
+
+## 9. 已知边界与未验证项
+
+**已知边界（不修代码，用户须知）**：
+- `.7z` 包需要 `py7zr` 或本机 7-Zip；未绑定程序不更新；程序占用时等待或跳过；系统通知依赖 Windows 通知中心。
+- 手动代理仅支持 `http://`，不支持 `socks5://`。
+- 长稳 T7（24h+ 托盘常驻）：**环境限制，无法判定，不写通过**（本机每日重启中断 15 分钟样本，详见 BACKLOG.md）。
+- 低优先级补测 8–11（自启/托盘/单实例、日志清理真实目录、三套皮肤、大文件续传）：**未跑，待验证**。
+- 真实系统级断网子项：**阻塞，未验证**（本环境 `api.github.com` 解析回环，防火墙出站规则不拦回环）。
+- BACKLOG.md 中 `verify_v1645/` / `verify_v1646/` / `evidence/` 等路径为测试期产物，当前仓库不含这些文件，仅作实测结论留档。
+
+---
+
+# 附录：原《PROJECT.md》全文与逐版本补记（原文保留）
+
+> 以下章节编号属于原始文档，与正文 §1–§9 无关。其中 §6「`load_config()` = 默认 + 浅合并」已被 v1.6.22「默认 + 用户层」取代；§14 的「滚动 20 份」已被 v1.6.43「7 天 + 400 份」取代；§9 的验证脚本与截图说明反映当时测试环境，当前以正文 §8 与 BACKLOG.md 为准。
+
+---
+
 # PROJECT · 项目地图（给 AI / 开发者）
 
 > 本文面向「需要接着改这份代码」的人或 AI。读完应该能回答：代码在哪、一次检查/更新怎么走、哪些约定不能破、改完怎么验证。
 > 人类用户请看 [README.md](README.md)，版本变更请看 [update.md](update.md)。
 
-**30 秒版**：`core.py` 是不带 Qt 的纯逻辑引擎（扫描 / 下载 / 解压 / 覆盖 / 回滚 / 网络），`app.py` 是窗口 + 6 个后台 worker + 单实例入口，`pages.py` 是首页/列表/设置/更新策略与弹窗。业务判定集中在 `core.py`；**下载与镜像策略经过多次返工，改之前务必读第 8 节的不变量**。
+**30 秒版**：`core.py` 是不带 Qt 的纯逻辑引擎（扫描 / 下载 / 解压 / 覆盖 / 回滚 / 网络），`app.py` 是窗口 + 5 个后台 worker + 单实例入口，`pages.py` 是首页/列表/设置/更新策略与弹窗。业务判定集中在 `core.py`；**下载与镜像策略经过多次返工，改之前务必读第 8 节的不变量**。
 
 ---
 
