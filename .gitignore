@@ -14,6 +14,7 @@ moved_check.png
 
 # 开发产物
 *.spec
+!AutomateUpdater.spec
 *.bak
 diag_*.png
 zoom_*.png
