@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.50"
+APP_VERSION = "1.6.51"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -2925,17 +2925,29 @@ class Engine:
 
     def _git_fetch(self, repo: str, deadline: float = 0):
         base_cfg = ["-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60"]
+        # Windows 上 git 若被配置为 OpenSSL 后端且缺 CA 证书，直连 github.com 会恒定报
+        # "unable to get local issuer certificate"，导致所有 Git 程序扫描失败。
+        # 改用 schannel（Windows 系统证书链）：只作用于本次 fetch 的临时 -c 参数，
+        # 不修改用户 git config，也不影响其它程序。
+        if os.name == "nt":
+            base_cfg += ["-c", "http.sslBackend=schannel"]
         attempts = []
         if self.proxy:
             attempts.append((f"代理", base_cfg + ["-c", f"http.proxy={self.proxy}",
                                                  "-c", f"https.proxy={self.proxy}"]))
         attempts.append(("直连", base_cfg))
-        mirror = self.ensure_mirror()
-        if mirror and is_https_github(repo):
-            # insteadOf 的 base 必须带尾斜杠；即使上面源头规范化了，这里也兜底——
-            # 防止以后有人从别的路径（旧配置缓存、测速缓存）拿到未规范化的值
-            base = mirror.rstrip("/") + "/"
-            attempts.append(("镜像", base_cfg + ["-c", f"url.{base}https://github.com/.insteadOf=https://github.com/"]))
+        # 镜像不只试最快一条：单节点偶发 404/502 曾让 Git 程序频繁报「网络/代理不可用」。
+        # 按当天测速排名依次尝试前 6 条，失败自动切下一条（与 API 查询 top_mirrors(6) 同策略）。
+        self.ensure_mirror()
+        if is_https_github(repo):
+            for m in self.top_mirrors(6):
+                # insteadOf 的 base 必须带尾斜杠；即使上面源头规范化了，这里也兜底——
+                # 防止以后有人从别的路径（旧配置缓存、测速缓存）拿到未规范化的值。
+                # 注意：本类镜像要求路径保留 https://github.com/（即把 https://github.com/
+                # 替换为 <mirror>/https://github.com/），已实测与 gh.monlor.com 等节点匹配。
+                base = m.rstrip("/") + "/"
+                attempts.append((f"镜像 {base}", base_cfg +
+                                 ["-c", f"url.{base}https://github.com/.insteadOf=https://github.com/"]))
         last = ""
         for label, cfg in attempts:
             if self.cancel.is_set():
