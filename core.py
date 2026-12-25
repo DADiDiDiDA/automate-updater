@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.49"
+APP_VERSION = "1.6.50"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -179,7 +179,7 @@ _REPO_NOISE = re.compile(r"(MaaFramework|MaaAssistantArknights/MaaFramework|shie
 def config_dir() -> str:
     """配置/缓存目录：程序所在目录可写就用旁边，否则用 %APPDATA%。"""
     base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
-    # onefile 打包时 sys.executable 是 exe 本身，取它的目录
+    # 打包时 sys.executable 是 exe 本身，取它所在目录（onedir 下即 exe 目录，不是 _internal）
     for cand in (base, os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "AutomateUpdater")):
         try:
             os.makedirs(cand, exist_ok=True)

@@ -7,8 +7,8 @@
 | 项目 | 说明 |
 | --- | --- |
 | 平台 | Windows 10 / 11 |
-| 技术栈 | Python 3 · PySide6 · pillow · PyInstaller（单文件 exe，便携） |
-| 当前版本 | **v1.6.49** |
+| 技术栈 | Python 3 · PySide6 · pillow · PyInstaller（onedir 目录分发，便携） |
+| 当前版本 | **v1.6.50** |
 | 仓库 | [DADiDiDiDA/automate-updater](https://github.com/DADiDiDiDA/automate-updater) |
 | 外部依赖 | `git`（仓库类程序）、`7-Zip` 或 `py7zr`（`.7z` 包） |
 
@@ -34,7 +34,7 @@
 
 一堆从 GitHub 下的绿色版程序散在几个文件夹里，逐个开仓库页看有没有新版很麻烦。本程序把「检查根目录」里的每个子文件夹当成一个待更新程序，自动识别它的来源、比对本地与远端版本、下载替换，并保留用户数据目录。
 
-- 程序本体是单文件 exe，**便携**：配置与记录写在 exe 同目录，整个文件夹可随意搬走。
+- 程序本体是 `AutomateUpdater.exe` + `_internal\` 目录（onedir 分发），**便携**：配置与记录写在 exe 同目录，整个文件夹可随意搬走；`AutomateUpdater.exe` 与 `_internal\` 必须同级，不能只拷 exe。
 - 重复双击不会再开第二个窗口，而是把已有窗口叫到前面（单实例）。
 - 打开后先离线展示上次结果；当天第一次打开会完整检查一遍（准备流程每天只做一次），此后按后台间隔反复查版本，手动「立即检查」随时可用。
 
@@ -214,6 +214,8 @@ python -m PyInstaller AutomateUpdater.spec --noconfirm --clean
 
 依赖：`PySide6`、`pillow`；`.7z` 包可选 `py7zr` 或本机 7-Zip。`build/`、`dist/`、`_test/`、`config.json`、`records.json` 均为本地产物，不入库。
 
+打包产出 `dist\AutomateUpdater\` 目录（`AutomateUpdater.exe` + `_internal\`，DLL、`assets\` 与 `update.md` 都在 `_internal\` 内）。部署到 `D:\玩机工具\更新\` 时先退出旧实例，把旧 exe（及旧 `_internal\`，如有）移入回收站，再把新 `AutomateUpdater.exe` 与 `_internal\` 一起复制过去；不能只拷 exe。
+
 ## 常见问题
 
 **检查时有些程序报「HTTP 403/429」**
@@ -244,6 +246,7 @@ GitHub API 匿名限流（每 IP 每小时 60 次）。设置 → 网络 → 填
 - 程序正在运行时会被跳过（或按设置自动等待），避免文件占用。
 - 系统通知依赖 Windows 通知中心；关闭「专注助手 / 勿扰」才能看到。
 - 体积排序统计的是本地目录大小（跳过 `.git`），首次扫描会略微增加耗时。
+- **分发形态**：v1.6.50 起为 onedir 目录（`AutomateUpdater.exe` + 同级 `_internal\`），不能只拷 exe；启动不再把单文件解压到临时目录，磁盘占用相应增加。
 - **自带更新器的程序（launcher/app 结构）**：v1.6.49 起支持 `subdir` 探测——识别到根 launcher + `app\` 子目录主程序的结构时，自动改读主程序版本（如 BetterPetitPlanet 读 `app\BetterPetitPlanet.exe` 而非根 launcher），不再持续误报待更新。更新时按包根整体覆盖，保持 launcher 结构。详见 BACKLOG.md「B1」。
 - **手动标记版本**：程序被外部工具更新后，标记会按实读自动清除（v1.6.47 起）；v1.6.49 起 record 型程序扫描时会先在常见子目录找可实读的版本文件，找到即升级为实读（标记自愈）；仅当真读不到版本文件时才退化为「需手动标记」（BACKLOG.md「B2」）。
 
@@ -260,7 +263,7 @@ GitHub API 匿名限流（每 IP 每小时 60 次）。设置 → 网络 → 填
 
 - **不做什么**：不做游戏日常检查（daily-checker 的职责）；不碰未绑定程序、不改文件夹名称、不装系统级依赖、不弹控制台窗口。
 - **不能破的约束**：`config.user.json` 是唯一权威配置层；下载断流只看 20 秒无写入且同源续传（不按速度换源）；`sha256` 必须走 `_norm_digest()`；安装策略只走 `Engine.install_mode_for()`，`incremental` 绝不删除；解压后 anchor 必检、失败回滚不写 `records`；Token 只随官方 API 且无代理/本机代理发送。完整清单与代码位置见 [PROJECT.md](PROJECT.md) §4。
-- **改完怎么验证**：`core.py` 纯逻辑改动补纯 Python 断言，UI 改动补离屏 `MainWindow` 冒烟（测试惯例见 `PROJECT.md` §8）；真机关键路径与未验证项见 [BACKLOG.md](BACKLOG.md)。打包 `python -m PyInstaller AutomateUpdater.spec --noconfirm --clean`。
+- **改完怎么验证**：`core.py` 纯逻辑改动补纯 Python 断言，UI 改动补离屏 `MainWindow` 冒烟（测试惯例见 `PROJECT.md` §8）；真机关键路径与未验证项见 [BACKLOG.md](BACKLOG.md)。打包 `python -m PyInstaller AutomateUpdater.spec --noconfirm --clean`（v1.6.50 起 onedir，产出 `dist\AutomateUpdater\` 的 `AutomateUpdater.exe` + `_internal\`，部署时两者同级整体复制）。
 - **术语约定**：「检查根目录 (roots)」= 扫描起点；「展开层」= `config.json`，「用户层」= `config.user.json`；「准备流程」= `daily_bootstrap()`（按天闸门），「查版本」= `scan_all()`（按后台间隔）；「安装策略」= `clean` / `overwrite` / `wipe` / `incremental`。
 - **文档与代码不一致时**：以当前代码为准修订文档并单列清单供维护者复核，不顺手改代码或版本号。
 

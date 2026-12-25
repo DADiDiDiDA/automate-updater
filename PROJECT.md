@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)，实测待办与边界见 [BACKLOG.md](BACKLOG.md)。
-> 代码事实核对基线：`core.py:45 APP_VERSION = "1.6.49"`。
+> 代码事实核对基线：`core.py:45 APP_VERSION = "1.6.50"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -56,7 +56,7 @@ app.py ──> pages.py ──> widgets.py ──> theme.py / backdrop.py
 | `theme.py` / `backdrop.py` | 主题 | 3 套皮肤 × 明暗；`tint()` / `flat()` / `scoped()`；玻璃背景实时取景 |
 | `tray.py` | 托盘 | 蓝紫渐变 + 白箭头 + 红点角标、右键菜单、悬停提示 |
 | `autostart.py` | 系统 | `HKCU\...\Run` 值名 `AutomateUpdater`；`repair()` 便携自愈 |
-| `AutomateUpdater.spec` | 构建 | PyInstaller onefile，`assets/` 与 `update.md` 打进包，`console=False` |
+| `AutomateUpdater.spec` | 构建 | PyInstaller onedir（v1.6.50 起）：`EXE(exclude_binaries=True)` + `COLLECT(contents_directory="_internal")`，`assets/` 与 `update.md` 打进 `_internal\`，`console=False`、不启用 UPX |
 | `assets/` · `tools/` | 资源 / 开发脚本 | 图标；诊断用脚本（多数被 `.gitignore` 排除） |
 
 ## 4. 关键不变量（改代码前必须看）
@@ -89,6 +89,7 @@ app.py ──> pages.py ──> widgets.py ──> theme.py / backdrop.py
 | 自定义 `proxy_ports` 退出时被重置 | 设置页曾从 `cfg["proxy"]["proxy_ports"]` 读，权威位置是顶层 `cfg["proxy_ports"]` | 只从顶层读写（v1.6.46 D1 修复） |
 | 撤销后版本显示矛盾 | 版本未知时残留旧 `it.local` | 清空 `it.local`，界面 unknown 分支不显示远端版本（v1.6.46 O1 修复） |
 | 备份写 manifest 时 `FileNotFoundError` | `shutil.copytree` 的 `copystat` 让新备份 mtime = 源目录 mtime，按 mtime 清理时把刚建的删掉 | `backup_dir()` 复制后 `os.utime(out, None)`，清理候选排除本次产物 |
+| 只复制了 `AutomateUpdater.exe`，双击报缺少 DLL / 起不来 | onedir 依赖同级 `_internal\`（DLL、`assets\`、`update.md` 都在其中） | 部署/迁移时 `AutomateUpdater.exe` 与 `_internal\` 一起复制（v1.6.50 起）；`app.py:2032 resource_path()` 走 `sys._MEIPASS`（onedir 下即 `_internal\`） |
 | 更新后某些程序一直误报旧版本 | launcher/app 分离结构，探测指向根 launcher 旧版本 | `version_spec.subdir` 指向 `app` 子目录（v1.6.49 B1） |
 | 界面正常但后台没做事 | Qt 槽异常被吞 | `_excepthook` 写 `crash.log`，提交前检查是否新增异常 |
 | 排除项写了却没生效 | 写成路径或带尾斜杠；v1.6.20 起只按填写的小写相对路径匹配 | 用 `Excludes(root, entries)` 与 `excluded_hits()` 校验，勿手写字符串前缀 |
@@ -118,7 +119,7 @@ app.py ──> pages.py ──> widgets.py ──> theme.py / backdrop.py
 | 新增安装模式 | `INSTALL_MODES` / `INSTALL_MODE_LABELS` / `INSTALL_MODE_SHORT` + `_install_with_retry()` 分支 + `StrategyPage._sync_mode_desc()` 文案 |
 | 新增页面 / 导航 | `app.py:_NAV_ORDER` 与 `_NAV_TITLES` + `MainWindow` 内 `QStackedWidget` + `pages.py` 页面类；所有定位按 key，不按索引 |
 | 新增通知渠道 | `default_config()` 对应段 + `MainWindow` 通知分派；钉钉口径见 `send_dingtalk_raw()`（仅认 `errcode == 0`，非 JSON 返回 False） |
-| 新增随包资源 | `AutomateUpdater.spec` 的 `datas` + `resource_path()` 读取（源码运行与打包运行都要能读） |
+| 新增随包资源 | `AutomateUpdater.spec` 的 `datas` + `resource_path()` 读取（源码运行与打包运行都要能读；onedir 下 `sys._MEIPASS` 指向 `_internal\`） |
 
 ## 8. 怎么验证
 
@@ -129,6 +130,7 @@ python app.py --tray                # 后台静默启动（开机自启用这个
 python -m PyInstaller AutomateUpdater.spec --noconfirm --clean
 ```
 
+- v1.6.50 起为 onedir：产物 `dist\AutomateUpdater\`（`AutomateUpdater.exe` + `_internal\`）；部署时 `AutomateUpdater.exe` 与 `_internal\` 必须同级整体复制，`config_dir()` 取 exe 所在目录（不是 `_internal\`）。
 - 回归脚本惯例：放 `_test/`（不入库），命名 `verify_au_v<版本>.py`；核心逻辑优先纯 Python 断言，UI 改动补离屏 `MainWindow` 冒烟（`win._save_cfg` 打 no-op，避免写真实配置）。截图前改 `core.APP_ID` 防撞单实例。
 - 提交前确认：`config.json` / `config.user.json` / `records.json` 未入库、无真实凭证、版本号与 `core.APP_VERSION` 一致、`crash.log` 无新增异常。
 - 真机已验证路径（见 BACKLOG.md）：真实端到端更新（ripgrep 14.1.0→16.0.0）、真实网络异常（502/404/429/错误页/Token 401/Content-Length 不符）、CLI 计划任务 FIFO 排队、四种安装模式、真实撤销、B1/B2/D1/O1 修复回归。
@@ -140,6 +142,7 @@ python -m PyInstaller AutomateUpdater.spec --noconfirm --clean
 - 手动代理仅支持 `http://`，不支持 `socks5://`。
 - 长稳 T7（24h+ 托盘常驻）：**环境限制，无法判定，不写通过**（本机每日重启中断 15 分钟样本，详见 BACKLOG.md）。
 - 低优先级补测 8–11（自启/托盘/单实例、日志清理真实目录、三套皮肤、大文件续传）：**未跑，待验证**。
+- **分发形态（v1.6.50）**：onedir 目录分发（`AutomateUpdater.exe` + 同级 `_internal\`），不能只拷 exe；已在本机完成构建与启动冒烟，未做代码签名与多版本 Windows 矩阵实测。
 - 真实系统级断网子项：**阻塞，未验证**（本环境 `api.github.com` 解析回环，防火墙出站规则不拦回环）。
 - BACKLOG.md 中 `verify_v1645/` / `verify_v1646/` / `evidence/` 等路径为测试期产物，当前仓库不含这些文件，仅作实测结论留档。
 
