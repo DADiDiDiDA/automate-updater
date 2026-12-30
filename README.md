@@ -8,7 +8,7 @@
 | --- | --- |
 | 平台 | Windows 10 / 11 |
 | 技术栈 | Python 3 · PySide6 · pillow · PyInstaller（onedir 目录分发，便携） |
-| 当前版本 | **v1.6.50** |
+| 当前版本 | **v1.6.51** |
 | 仓库 | [DADiDiDiDA/automate-updater](https://github.com/DADiDiDiDA/automate-updater) |
 | 外部依赖 | `git`（仓库类程序）、`7-Zip` 或 `py7zr`（`.7z` 包） |
 
@@ -197,7 +197,7 @@ AutomateUpdater.exe --show
 | `records.json` | 版本记录、更新时间、上次检查时间，以及供离线还原用的 `snapshot` 快照（启动先离线铺列表；更新成功或扫描完成会刷新它） |
 | `config_backups/` | 每次写配置前的上一版快照（`config-*` 与 `userlayer-*` 两类，按分钟去重、保留 7 天内全部 + 400 份数量兜底）；设置意外丢失时可从这里恢复 |
 | `config.save.log` | 配置写盘审计（时间 / 进程号 / 关键项数量，不记任何密钥）；「设置又没了」时用来定位是谁写的 |
-| `crash.log` | Qt 事件循环异常的兜底日志 |
+| `crash.log` | Qt 事件循环异常的兜底日志；运行期日志与临时残留由 `cleanup_runtime()` 统一清理，**最多保留 7 天**（`core._RUNTIME_KEEP_DAYS`） |
 
 配置采用「**代码默认 + 用户层**」两层持久化：你改过的设置只写进 `config.user.json`，`config.json` 是每次根据默认值和你的改动重新展开的快照。这样程序升级改了默认配置，也不会把你改过的项目重置回去；只有你没碰过的默认项会跟着新版本升级。老安装（只有 `config.json`）首次启动会自动迁移出用户层。整个文件夹可随意复制或移动，配置跟着走。写盘前自动留备份；如果另一个进程在我们读盘之后改过配置，写回时会把它新增的排除项 / 单程序策略并回来，避免旧实例退出时把新设置覆盖掉。
 
