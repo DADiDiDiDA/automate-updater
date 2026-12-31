@@ -8,8 +8,10 @@
 | --- | --- |
 | 平台 | Windows 10 / 11 |
 | 技术栈 | Python 3 · PySide6 · pillow · PyInstaller（onedir 目录分发，便携） |
-| 当前版本 | **v1.6.51** |
+| 当前版本 | **v1.6.52** |
 | 仓库 | [DADiDiDiDA/automate-updater](https://github.com/DADiDiDiDA/automate-updater) |
+
+> **v1.6.52 变更**：精简设置页各行描述（后台检查、测速、代理、GitHub Token、社区节点等），移除未使用导入 / 无效 f-string，不改变功能逻辑。
 | 外部依赖 | `git`（仓库类程序）、`7-Zip` 或 `py7zr`（`.7z` 包） |
 
 ## 目录

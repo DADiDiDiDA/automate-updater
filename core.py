@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.51"
+APP_VERSION = "1.6.52"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -2782,7 +2782,7 @@ class Engine:
                     latest = next((r for r in rels if not r.get("draft")), None)
                 if latest is None:
                     it.status = "error"
-                    it.detail = f"该仓库只有草稿，未纳入检查"
+                    it.detail = "该仓库只有草稿，未纳入检查"
                     return it
                 if latest.get("prerelease"):
                     premark = "　· 预发布版"
@@ -2933,7 +2933,7 @@ class Engine:
             base_cfg += ["-c", "http.sslBackend=schannel"]
         attempts = []
         if self.proxy:
-            attempts.append((f"代理", base_cfg + ["-c", f"http.proxy={self.proxy}",
+            attempts.append(("代理", base_cfg + ["-c", f"http.proxy={self.proxy}",
                                                  "-c", f"https.proxy={self.proxy}"]))
         attempts.append(("直连", base_cfg))
         # 镜像不只试最快一条：单节点偶发 404/502 曾让 Git 程序频繁报「网络/代理不可用」。

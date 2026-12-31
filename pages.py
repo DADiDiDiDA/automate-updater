@@ -7,7 +7,7 @@ import os
 import re
 
 from PySide6.QtCore import QPoint, QRectF, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QDialog, QFileDialog,
                                QFrame, QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
                                QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
@@ -441,7 +441,6 @@ class HomePage(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        p = THEME.p
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
@@ -1537,7 +1536,7 @@ class SettingsPage(QWidget):
 
         mode = self._segmented([("auto", "跟随系统"), ("light", "浅色"), ("dark", "深色")],
                                THEME.mode, self._on_mode)
-        self._row(lay, "bright", "明暗模式", "默认跟随系统配色，也可以手动锁定", mode)
+        self._row(lay, "bright", "明暗模式", "默认跟随系统，也可手动切换", mode)
 
         self.blur_toggle = ToggleSwitch(bool(self.cfg.get("ui", {}).get("blur", True)))
         self.blur_toggle.toggled.connect(self._on_blur)
@@ -1583,12 +1582,12 @@ class SettingsPage(QWidget):
         self.tray_toggle = ToggleSwitch(bool(bg.get("close_to_tray", True)))
         self.tray_toggle.toggled.connect(self._save_background)
         self._row(lay, "apps", "关闭窗口时最小化到托盘",
-                  "程序继续在后台运行，托盘右键「退出」才真正结束", self.tray_toggle)
+                  "关闭后继续后台运行，托盘右键「退出」才结束", self.tray_toggle)
 
         self.startup_toggle = ToggleSwitch(autostart.is_enabled())
         self.startup_toggle.toggled.connect(lambda on: self.autostart_requested.emit(on))
         self._row(lay, "rocket", "开机自动启动",
-                  "开机后在后台静默运行，不弹出主界面；移动文件夹后重新打开本开关即可",
+                  "开机后台静默运行；移动文件夹后重新开启一次",
                   self.startup_toggle)
 
         # v1.6.10：这个开关只管「常驻时按间隔查版本」，不再决定启动首次检查。
@@ -1602,8 +1601,7 @@ class SettingsPage(QWidget):
             int(bg.get("interval_min") or 60), 5, 1440, 5, " 分钟", 108)
         self.interval_spin.valueChanged.connect(self._save_background)
         self._row(lay, "timer", "后台检查间隔",
-                  "程序运行时每隔这么久联网查一次版本（窗口开着也查）；"
-                  "拉取社区节点和全量测速仍每天只做一次", self.interval_spin)
+                  "程序运行时每隔这么久查一次版本；测速与节点仍每天只做一次", self.interval_spin)
 
         self.auto_combo = ThemedCombo(
             [("off", "只通知，不自动更新"), ("notify", "静默更新，完成后提示"),
@@ -1611,7 +1609,7 @@ class SettingsPage(QWidget):
             bg.get("auto_mode", "off"), 196)
         self.auto_combo.changed.connect(self._save_background)
         self._row(lay, "download", "发现新版本时",
-                  "静默更新会在后台直接替换文件（覆盖前仍会备份）", self.auto_combo)
+                  "静默更新会在后台直接替换文件，覆盖前先备份", self.auto_combo)
 
         # ---- 通知方式：一个可展开的设置项，里面放全部通知相关设置 ----
         body = QWidget()
@@ -1690,12 +1688,10 @@ class SettingsPage(QWidget):
             mins = 60
         if not bg.get("check_enabled", True):
             self.sched_row.set_desc(
-                "后台定时检查已关闭；今天第一次打开程序仍会自动检查一次，"
-                "之后只能在托盘右键或主界面手动检查")
+                "已关闭后台定时检查；今天首次打开仍会检查一次")
             return
         self.sched_row.set_desc(
-            f"程序运行时每隔 {mins} 分钟联网查一次版本（窗口可见时也查，关闭窗口不会退出）；"
-            "启动时今天第一次打开会先跑测速 / 拉节点，再查更新")
+            f"每 {mins} 分钟检查一次；今天首次打开会先测速 / 拉节点再检查")
 
     def _toggle_notify(self, key: str, chip) -> None:
         on = not self._notify_state.get(key, False)
@@ -1887,15 +1883,13 @@ class SettingsPage(QWidget):
         bl.addWidget(self.probe_btn)
         self.mirror_lbl = _label(self._mirror_summary(), 11, "text_muted", wrap=True)
         self._row(lay, "refresh", "每天自动测速一次",
-                  "每天测速内置加速地址与全部线路，下载前按速度择优；"
-                  "关掉后启动检查会跳过测速步骤", box, self.mirror_lbl)
+                  "每天测速加速地址与全部线路，下载时按速度择优；关闭则跳过测速", box, self.mirror_lbl)
 
         self.probe_toggle = ToggleSwitch(bool(mcfg.get("probe_before", True)))
         self.probe_toggle.setToolTip("下载前若当天还没测速就补测一次，之后按速度顺序尝试线路")
         self.probe_toggle.toggled.connect(self._save_mirrors)
         self._row(lay, "download", "下载前补测速",
-                  "下载前若当天还没测过速就补测一次；关掉后直接用上次缓存的测速结果，"
-                  "断流仍会自动续传 / 换线路", self.probe_toggle)
+                  "当天还没测速时下载前补测一次；关闭则用上次缓存结果，断流仍会续传", self.probe_toggle)
 
         # ---- 代理：自动探测 / 手动指定 / 不使用 ----
         pcfg = self.cfg.setdefault("proxy", {})
@@ -1921,8 +1915,7 @@ class SettingsPage(QWidget):
         self.ports_edit.editingFinished.connect(self._save_proxy)
         self.ports_row = self._row(
             lay, "settings", "自动探测端口",
-            "「本地代理 = 自动探测」时逐个尝试这些本机端口；写好几个用逗号分隔，"
-            "SOCKS 端口（1080/1081）会自动跳过，留空等于不探测", self.ports_edit)
+            "自动探测本地代理时尝试这些本机端口，逗号分隔；留空不探测", self.ports_edit)
         self.ports_row.setVisible(mode == "auto")
 
         self.proxy_edit = QLineEdit((pcfg.get("url") or ""))
@@ -1932,7 +1925,7 @@ class SettingsPage(QWidget):
         self.proxy_edit.editingFinished.connect(self._save_proxy)
         self.proxy_addr_row = self._row(
             lay, "settings", "代理地址",
-            "仅支持 http://（SOCKS5 请在本机转成 HTTP 端口）；带密码写成 http://用户名:密码@主机:端口",
+            "仅支持 http://；带密码写成 http://用户名:密码@主机:端口",
             self.proxy_edit)
         self.proxy_addr_row.setVisible(mode == "manual")
 
@@ -1982,10 +1975,8 @@ class SettingsPage(QWidget):
         tfl.addWidget(self.token_gen_btn, 0, Qt.AlignVCenter)
         self.token_row = self._row(
             lay, "key", "GitHub Token",
-            "检查更新走 GitHub API，匿名每小时只有 60 次，程序多了容易碰到 403/429；"
-            "点下方「生成 Token →」到 GitHub 生成一个填进来（无需勾选任何权限），"
-            "限额提到 5000 次/小时；填好可点「检测有效性」确认。"
-            "Token 只发送给 GitHub 官方接口，不会经过第三方镜像",
+            "检查更新走 GitHub API，匿名每小时仅 60 次；填 Token 可提到 5000 次/小时，"
+            "点「生成 Token →」获取，只发送给 GitHub 官方",
             token_box, token_foot)
 
         # 社区节点：每天自动同步一次，和手动列表一起参与测速；「查看…」看全部节点明细
@@ -2008,13 +1999,11 @@ class SettingsPage(QWidget):
         nbl.addWidget(self.node_btn)
         self.node_lbl = _label(self._nodes_desc(), 11, "text_muted", wrap=True)
         self._row(lay, "download", "社区加速节点",
-                  "每天抓取一次；不依赖你开着本地加速：直连不通就用已缓存的最快线路转发；"
-                  "点「查看…」看全部节点与测速明细", nbox, self.node_lbl)
+                  "每天抓取一次社区节点；直连不通时用已缓存的最快线路转发", nbox, self.node_lbl)
 
         # 断流续传：不按速度判断，也不做成开关（以前那个阈值反而更容易来回切源）
         self._row(lay, "link", "断流自动续传",
-                  "连续 20 秒没有数据才判定断流：先在当前线路从断点续传，连续 3 次续不上"
-                  "才换下一个加速地址；返回错误页或大小不符的线路会被直接跳过")
+                  "连续 20 秒无数据才判断流：先断点续传 3 次，再换下一个加速地址")
 
     def _on_sync_nodes(self):
         self.node_btn.setEnabled(False)
@@ -2209,7 +2198,7 @@ class SettingsPage(QWidget):
                   self._small_btn("打开", self._open_backup))
         self._row(lay, "check", "便携模式", "配置与备份都在 exe 同目录，整个文件夹可随意移动")
         self._row(lay, "apps", "快捷键",
-                  "Ctrl+1/2/3 切换页面　F5 重新检查　右键程序行可绑定仓库、标记版本、下载文件筛选、排除文件夹")
+                  "Ctrl+1/2/3 切换页面　F5 重新检查　右键程序行可绑定仓库 / 排除文件夹")
 
     def _small_btn(self, text: str, slot) -> QPushButton:
         b = QPushButton(text)

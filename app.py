@@ -914,7 +914,6 @@ class MainWindow(QWidget):
 
 
     def _update_logo(self) -> None:
-        p = THEME.p
         pm = QPixmap(60, 60)
         pm.setDevicePixelRatio(2.0)
         pm.fill(Qt.transparent)
