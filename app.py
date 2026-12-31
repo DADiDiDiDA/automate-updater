@@ -824,6 +824,8 @@ class MainWindow(QWidget):
             parts.append(f"{counts['install_mode_map']} 个安装策略")
         if counts.get("preserve_map"):
             parts.append(f"{counts['preserve_map']} 个保留名单")
+        if counts.get("delete_policy_map"):
+            parts.append(f"{counts['delete_policy_map']} 个删除方式")
         if QMessageBox.question(
                 self, "导入完成",
                 "已合并：" + "、".join(parts) + "。\n\n"
@@ -2114,7 +2116,7 @@ class MainWindow(QWidget):
             self.toast.show_text(f"「{it.name}」将保留 {len(dlg.chosen)} 个文件夹")
 
     def edit_strategy(self, key: str) -> None:
-        """策略徽章 / 右键「更新策略…」：给单个程序指定更新时的文件替换策略。"""
+        """策略徽章 / 右键「更新策略…」：给单个程序指定更新策略和旧文件删除方式。"""
         it = next((i for i in self.items if i.key == key), None)
         if not it:
             return
@@ -2127,10 +2129,17 @@ class MainWindow(QWidget):
         g = (self.cfg.get("update") or {}).get("install_mode", core.DEFAULT_INSTALL_MODE)
         if g not in core.INSTALL_MODES:
             g = core.DEFAULT_INSTALL_MODE
-        dlg = StrategyDialog(self, it.name, override, g)
+        del_override = (self.cfg.get("delete_policy_map") or {}).get(it.name.lower(), "")
+        if del_override not in core.DELETE_POLICIES:
+            del_override = ""
+        g_del = (self.cfg.get("update") or {}).get("delete_policy", core.DEFAULT_DELETE_POLICY)
+        if g_del not in core.DELETE_POLICIES:
+            g_del = core.DEFAULT_DELETE_POLICY
+        dlg = StrategyDialog(self, it.name, override, g, del_override, g_del)
         if not dlg.exec():
             return
         self.engine.set_install_mode(it.name, dlg.value())
+        self.engine.set_delete_policy(it.name, dlg.value_del())
         self._sync_item_modes()
         self.page_strategy.set_items(self.items)
         mode = self.engine.install_mode_for(it.name)

@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.58"
+APP_VERSION = "1.6.59"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -108,6 +108,24 @@ INSTALL_MODE_SHORT = {
     "overwrite": "只替换",
     "wipe": "清空",
     "incremental": "增量",
+}
+
+# 旧文件删除方式（v1.6.59）：更新时「清理旧文件」这一步怎么删。
+#   purge    彻底删除：直接删除，不进回收站（默认，与 v1.6.58 及之前行为一致）
+#   recycle  移至回收站：走 Windows Shell API（SHFileOperationW + FOF_ALLOWUNDO），
+#            删掉的旧文件可在回收站找回。仅作用于「清理旧文件」这一步——下载
+#            缓存 .part、解压临时目录、备份轮转等内部清理始终彻底删除。
+# 注意：回收站放不下的超大文件会报错（不会静默改回彻底删除），此时换用
+# purge 策略或清空回收站后重试。
+DELETE_POLICIES = ("purge", "recycle")
+DEFAULT_DELETE_POLICY = "purge"
+DELETE_POLICY_LABELS = {
+    "purge": "彻底删除",
+    "recycle": "移至回收站",
+}
+DELETE_POLICY_HINTS = {
+    "purge": "旧文件直接删除，不进回收站（默认，最省空间）",
+    "recycle": "删掉的旧文件进系统回收站，误删可从回收站找回；大文件删除会慢一些",
 }
 
 DEFAULT_MIRRORS = [
@@ -306,6 +324,7 @@ def default_config() -> dict:
         "preserve": list(DEFAULT_PRESERVE),
         "preserve_map": {},                    # 程序名(小写) → {"custom": True, "list": [...]}
         "install_mode_map": {},                # 程序名(小写) → clean/overwrite/wipe/incremental（缺省跟随全局）
+        "delete_policy_map": {},               # 程序名(小写) → purge/recycle（缺省跟随全局）
         "proxy_ports": list(DEFAULT_PROXY_PORTS),
         "proxy": {"mode": "auto", "url": ""},   # auto 自动探测 | manual 手动指定 | off 不用
         # GitHub Personal Access Token：填了之后 API 限额从匿名 60 次/小时提到 5000 次/小时，
@@ -333,9 +352,11 @@ def default_config() -> dict:
             "daily": {},
         },
         # install_mode：全局默认策略，见 INSTALL_MODES（默认 clean=删除后覆盖）
+        # delete_policy：更新时旧文件的删除方式，见 DELETE_POLICIES（默认 purge=彻底删除）
         # retry_on_locked：目标文件被其它进程占用时自动暂停并重试，而不是直接判失败
         # scan_workers：同时联网检查的程序数（默认 3，逐个错峰启动，1 = 严格排队）
         "update": {"timeout_min": 10, "install_mode": DEFAULT_INSTALL_MODE,
+                   "delete_policy": DEFAULT_DELETE_POLICY,
                    "retry_on_locked": True, "retry_wait_min": 5,
                    "scan_workers": SCAN_WORKERS_DEFAULT,
                    "prerelease": False},          # 是否把 GitHub 预发布版纳入更新候选
@@ -403,6 +424,10 @@ def _normalize(cfg: dict) -> dict:
     u.setdefault("retry_wait_min", 5)
     if u.get("install_mode") not in INSTALL_MODES:
         u["install_mode"] = DEFAULT_INSTALL_MODE
+    # 全局删除方式（v1.6.59）：非法值回落默认
+    u.setdefault("delete_policy", DEFAULT_DELETE_POLICY)
+    if u.get("delete_policy") not in DELETE_POLICIES:
+        u["delete_policy"] = DEFAULT_DELETE_POLICY
     # 单程序安装策略：只保留合法键值，键统一小写，非法值直接丢弃（跟随全局）
     mm = cfg.get("install_mode_map")
     if not isinstance(mm, dict):
@@ -414,6 +439,17 @@ def _normalize(cfg: dict) -> dict:
             if key and v in INSTALL_MODES:
                 clean_mm[key] = v
         cfg["install_mode_map"] = clean_mm
+    # 单程序删除方式：同 install_mode_map 清洗规则
+    dm = cfg.get("delete_policy_map")
+    if not isinstance(dm, dict):
+        cfg["delete_policy_map"] = {}
+    else:
+        clean_dm = {}
+        for k, v in dm.items():
+            key = str(k).strip().lower()
+            if key and v in DELETE_POLICIES:
+                clean_dm[key] = v
+        cfg["delete_policy_map"] = clean_dm
     try:
         u["timeout_min"] = max(1, int(u.get("timeout_min") or 10))
     except Exception:
@@ -887,7 +923,8 @@ def daily_state(cfg: dict) -> dict:
 # 读取：默认 → config.json → config.user.json（用户层优先级最高）
 # 写入：先写用户层再写展开层；中途崩了用户层还在，重启不会丢设置。
 # 这样程序升级改了默认配置，也不会把用户改过的项目覆盖掉。
-USER_OWNED_MAPS = ("install_mode_map", "preserve_map", "manual_versions")
+USER_OWNED_MAPS = ("install_mode_map", "preserve_map", "manual_versions",
+                   "delete_policy_map")
 _REMOVE_KEY = "__au_remove__"
 
 
@@ -895,7 +932,8 @@ _REMOVE_KEY = "__au_remove__"
 # 只带走「程序绑定关系」相关数据（programs / manual_versions /
 # install_mode_map / preserve_map），不带根目录、代理、镜像等本机环境项，
 # 便于把一台机器调好的绑定搬到另一台机器或做备份。
-BINDING_KEYS = ("programs", "manual_versions", "install_mode_map", "preserve_map")
+BINDING_KEYS = ("programs", "manual_versions", "install_mode_map", "preserve_map",
+                "delete_policy_map")
 
 
 def export_bindings(cfg: dict) -> dict:
@@ -2817,6 +2855,29 @@ class Engine:
         except Exception:
             pass
 
+    def delete_policy_for(self, name: str) -> str:
+        """某程序更新时旧文件的删除方式：单程序覆盖优先，否则用全局默认。"""
+        override = self._user_map("delete_policy_map").get((name or "").lower())
+        if override in DELETE_POLICIES:
+            return override
+        g = (self.cfg.get("update") or {}).get("delete_policy", DEFAULT_DELETE_POLICY)
+        return g if g in DELETE_POLICIES else DEFAULT_DELETE_POLICY
+
+    def set_delete_policy(self, name: str, policy: str) -> None:
+        """写入单程序的删除方式；policy 为空或非法表示改回跟随全局。"""
+        key = (name or "").lower()
+        if not key:
+            return
+        dm = self._user_map_or_set("delete_policy_map")
+        if policy in DELETE_POLICIES:
+            dm[key] = policy
+        else:
+            dm.pop(key, None)
+        try:
+            save_config(self.cfg)
+        except Exception:
+            pass
+
     # ---------- 排除文件夹 ----------
     def owner_root(self, path: str) -> dict | None:
         """找出某个路径属于哪个检查根目录（最长前缀匹配）。"""
@@ -3420,18 +3481,22 @@ class Engine:
                 raise RuntimeError(f"更新超时（超过 {self.timeout_sec() // 60} 分钟），已中止")
             pr(0.8, "替换文件" if attempt == 1 else f"重试替换文件（第 {attempt} 次）")
             try:
+                # 单程序删除方式优先，否则全局默认；读实时值，改完设置无需重扫即生效
+                dpol = self.delete_policy_for(it.name)
+                pol_tag = "，旧文件已移入回收站" if dpol == "recycle" else ""
                 if mode == "overwrite":
                     copied = copy_over(src_root, it.path, [])
                     return f"已覆盖安装 {it.remote}（写入 {copied} 项）"
                 if mode == "wipe":
-                    removed, copied = clean_replace(src_root, it.path, [])
+                    removed, copied = clean_replace(src_root, it.path, [], dpol)
                     return (f"已清空并安装 {it.remote}"
-                            f"（清理旧文件 {removed} 项，写入 {copied} 项）")
+                            f"（清理旧文件 {removed} 项{pol_tag}，写入 {copied} 项）")
                 if mode == "incremental":
                     copied = incremental_over(src_root, it.path, it.preserve)
                     return f"已增量更新到 {it.remote}（写入 {copied} 项）"
-                removed, copied = clean_replace(src_root, it.path, it.preserve)
-                return f"已更新到 {it.remote}（清理旧文件 {removed} 项，写入 {copied} 项）"
+                removed, copied = clean_replace(src_root, it.path, it.preserve, dpol)
+                return (f"已更新到 {it.remote}"
+                        f"（清理旧文件 {removed} 项{pol_tag}，写入 {copied} 项）")
             except Exception as e:
                 if not is_locked_error(e) or not wait_end:
                     raise
@@ -3662,7 +3727,8 @@ class Engine:
                     # 占用可能还没释放，回滚也重试几次；不检查 cancel（回滚必须尽量完成）
                     for _try in range(3):
                         try:
-                            clean_replace(it.archived, it.path, it.preserve)
+                            clean_replace(it.archived, it.path, it.preserve,
+                                          self.delete_policy_for(it.name))
                             rolled = "，已自动回滚到更新前备份"
                             break
                         except Exception as lock_err:
@@ -3829,7 +3895,8 @@ class Engine:
             pass
         pr(0.5, "还原备份")
         try:
-            removed, copied = clean_replace(bk, it.path, it.preserve)
+            removed, copied = clean_replace(bk, it.path, it.preserve,
+                                            self.delete_policy_for(it.name))
         except Exception as e:
             it.state, it.status = "failed", "error"
             it.detail = f"还原失败：{short(str(e), 90)}"
@@ -4577,11 +4644,71 @@ def copy_over(src_root: str, dst: str, preserve) -> int:
     return n
 
 
-def clean_replace(src_root: str, dst: str, preserve) -> tuple[int, int]:
+def recycle_path(path: str) -> None:
+    """把文件/文件夹移入系统回收站（Windows Shell API，v1.6.59）。
+
+    FO_DELETE + FOF_ALLOWUNDO：整个目录树原样进回收站，可从回收站还原。
+    成功无返回；失败抛异常——占用 / 权限类失败映射成 PermissionError（带
+    winerror），让上层现有的「等待重试」逻辑照常接管；其余失败抛 RuntimeError
+    并带 Shell 错误码。绝不静默回退成彻底删除：宁可报错让用户决定。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", ctypes.c_wchar_p),
+            ("pTo", ctypes.c_wchar_p),
+            ("fFlags", ctypes.c_ushort),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", wintypes.HANDLE),
+            ("lpszProgressTitle", ctypes.c_wchar_p),
+        ]
+
+    FO_DELETE = 3
+    FOF_SILENT = 0x4
+    FOF_NOCONFIRMATION = 0x10
+    FOF_ALLOWUNDO = 0x40
+    FOF_NOERRORUI = 0x400
+    FOF_WANTNUKEWARNING = 0x4000   # 回收站放不下时宁可报错，也不悄悄改成物理删除
+
+    op = SHFILEOPSTRUCTW()
+    op.hwnd = None
+    op.wFunc = FO_DELETE
+    # pFrom 需要双 NUL 结尾：c_wchar_p 赋值时 Python str 里带一个 "\0"，
+    # ctypes 再补一个结束符，正好凑成双 NUL
+    op.pFrom = str(path) + "\0"
+    op.pTo = None
+    op.fFlags = (FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO
+                 | FOF_NOERRORUI | FOF_WANTNUKEWARNING)
+    op.fAnyOperationsAborted = False
+    op.hNameMappings = None
+    op.lpszProgressTitle = None
+    rv = int(ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)))
+    if rv == 0 and not op.fAnyOperationsAborted:
+        return
+    name = os.path.basename(path.rstrip("\\"))
+    if rv in (5, 32, 33):
+        err = PermissionError(13, f"移入回收站失败（{name}）：文件被占用或拒绝访问（Shell 码 {rv}）")
+        err.winerror = rv
+        raise err
+    if op.fAnyOperationsAborted:
+        raise RuntimeError(f"移入回收站失败（{name}）：操作被中止（Shell 码 {rv}）")
+    raise RuntimeError(
+        f"移入回收站失败（{name}）：Shell 错误码 {rv}"
+        f"（可能是文件超出回收站容量、路径过长或所在盘不支持回收站）")
+
+
+def clean_replace(src_root: str, dst: str, preserve,
+                  policy: str = DEFAULT_DELETE_POLICY) -> tuple[int, int]:
     """净化覆盖：保留名单之外的全部删除，再写入新版内容。绝不改动目标目录名。
 
     rmtree 的 onerror 以前被 _force_remove 静默吞掉：文件被占用时删不掉却照样报成功，
     留下新旧混合的目录。现在把失败收集起来并抛出 FileLockedError，交给上层等待重试。
+    policy="recycle"（v1.6.59）时旧文件逐项移入系统回收站而不是直接删除；
+    回收站删除失败同样收集后抛错，绝不静默改回彻底删除。
     """
     keywords = preserve_keywords(preserve)
     removed = 0
@@ -4605,7 +4732,9 @@ def clean_replace(src_root: str, dst: str, preserve) -> tuple[int, int]:
             continue
         before = len(failed)
         try:
-            if os.path.isdir(p) and not os.path.islink(p):
+            if policy == "recycle":
+                recycle_path(p)
+            elif os.path.isdir(p) and not os.path.islink(p):
                 shutil.rmtree(p, onerror=on_rm_error)
             else:
                 os.remove(p)

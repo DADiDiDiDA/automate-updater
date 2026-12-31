@@ -1662,7 +1662,7 @@ class SettingsPage(QWidget):
         self._row(lay, "download", "发现新版本时",
                   "静默更新会在后台直接替换文件，覆盖前先备份", self.auto_combo)
 
-        # v1.6.56：程序绑定配置导出 / 导入（仓库绑定、手动版本、安装策略、保留名单）
+        # v1.6.56：程序绑定配置导出 / 导入（仓库绑定、手动版本、安装策略、保留名单、删除方式）
         bind_row = QWidget()
         flat(bind_row)
         brl = QHBoxLayout(bind_row)
@@ -1682,7 +1682,7 @@ class SettingsPage(QWidget):
         brl.addWidget(btn_imp)
         brl.addStretch(1)
         self._row(lay, "link", "程序绑定配置",
-                  "把程序仓库绑定 / 手动版本 / 安装策略 / 保留名单导出为 JSON，"
+                  "把程序仓库绑定 / 手动版本 / 安装策略 / 保留名单 / 删除方式导出为 JSON，"
                   "便于备份或迁移到其它机器", bind_row)
 
         # ---- 通知方式：一个可展开的设置项，里面放全部通知相关设置 ----
@@ -2373,15 +2373,21 @@ class SettingsPage(QWidget):
 
 
 class StrategyDialog(ThemedDialog):
-    """单个程序的更新策略：跟随全局 / 直接覆盖 / 删除后覆盖 / 先清空 / 仅增量。"""
+    """单个程序的更新策略：跟随全局 / 直接覆盖 / 删除后覆盖 / 先清空 / 仅增量。
 
-    def __init__(self, parent, name: str, current: str, global_mode: str):
+    v1.6.59 起同时设置「旧文件删除方式」：跟随全局 / 彻底删除 / 移至回收站。
+    """
+
+    def __init__(self, parent, name: str, current: str, global_mode: str,
+                 del_current: str = "", global_del: str = ""):
         super().__init__(parent, "更新策略", 520)
         self.value_ = current if current in core.INSTALL_MODES else ""
+        self.del_value_ = del_current if del_current in core.DELETE_POLICIES else ""
 
         self.body.addWidget(_label(f"「{name}」", 13, "text", bold=True))
         self.body.addWidget(_label(
-            "设置这个程序在更新时如何替换文件；选「跟随全局」则使用「更新策略」页里的默认策略。",
+            "设置这个程序在更新时如何替换文件、以及清理掉的旧文件进不进回收站；"
+            "选「跟随全局」则使用「更新策略」页里的默认设置。",
             11, "text_muted", wrap=True))
 
         g_lbl = core.INSTALL_MODE_LABELS.get(global_mode, global_mode)
@@ -2394,14 +2400,34 @@ class StrategyDialog(ThemedDialog):
         self.hint = _label(core.INSTALL_MODE_HINTS.get(self.value_ or global_mode, ""),
                            11, "text_muted", wrap=True)
         self.body.addWidget(self.hint)
+
+        g_del = core.DELETE_POLICY_LABELS.get(global_del, global_del)
+        del_items = [("", f"跟随全局（{g_del}）")]
+        del_items += [(p, core.DELETE_POLICY_LABELS[p]) for p in core.DELETE_POLICIES]
+        self.body.addWidget(_label("旧文件删除方式", 12, "text", bold=True))
+        self.del_combo = ThemedCombo(del_items, self.del_value_, 260)
+        self.del_combo.changed.connect(self._on_del_pick)
+        self.body.addWidget(self.del_combo)
+
+        self.del_hint = _label(
+            core.DELETE_POLICY_HINTS.get(self.del_value_ or global_del, ""),
+            11, "text_muted", wrap=True)
+        self.body.addWidget(self.del_hint)
         self.add_footer()
 
     def _on_pick(self, key: str) -> None:
         self.value_ = key if key in core.INSTALL_MODES else ""
         self.hint.setText(core.INSTALL_MODE_HINTS.get(self.value_ or "", ""))
 
+    def _on_del_pick(self, key: str) -> None:
+        self.del_value_ = key if key in core.DELETE_POLICIES else ""
+        self.del_hint.setText(core.DELETE_POLICY_HINTS.get(self.del_value_ or "", ""))
+
     def value(self) -> str:
         return self.value_
+
+    def value_del(self) -> str:
+        return self.del_value_
 
 
 class StrategyPage(QWidget):
@@ -2456,6 +2482,15 @@ class StrategyPage(QWidget):
             self._global_mode(), 176)
         self.mode_combo.changed.connect(self._on_global_mode)
         self.mode_row = self._row(g, "restore", "默认更新策略", "", self.mode_combo)
+
+        # 旧文件删除方式（v1.6.59）：更新清理旧文件时进不进回收站
+        self.del_combo = ThemedCombo(
+            [(p, core.DELETE_POLICY_LABELS[p]) for p in core.DELETE_POLICIES],
+            self._global_del_policy(), 176)
+        self.del_combo.changed.connect(self._on_global_del_policy)
+        self.del_row = self._row(g, "delete", "旧文件删除方式",
+                                 core.DELETE_POLICY_HINTS.get(self._global_del_policy(), ""),
+                                 self.del_combo)
 
         # 默认保留的文件夹（clean / incremental 生效）
         chips_box = QWidget()
@@ -2595,6 +2630,19 @@ class StrategyPage(QWidget):
         self._rebuild_programs()
         self.config_changed.emit()
 
+    # ---------- 全局删除方式（v1.6.59） ----------
+    def _global_del_policy(self) -> str:
+        p = (self.cfg.get("update") or {}).get("delete_policy", core.DEFAULT_DELETE_POLICY)
+        return p if p in core.DELETE_POLICIES else core.DEFAULT_DELETE_POLICY
+
+    def _on_global_del_policy(self, policy: str) -> None:
+        if policy not in core.DELETE_POLICIES:
+            return
+        self.cfg.setdefault("update", {})["delete_policy"] = policy
+        self.del_row.set_desc(core.DELETE_POLICY_HINTS.get(policy, ""))
+        self._rebuild_programs()
+        self.config_changed.emit()
+
     def _sync_mode_desc(self) -> None:
         """策略与保留名单联动：覆盖/清空模式下保留名单不生效。"""
         mode = self._global_mode()
@@ -2698,6 +2746,8 @@ class StrategyPage(QWidget):
             return
         overrides = self.cfg.get("install_mode_map") or {}
         n_over = sum(1 for it in rel if (overrides.get((it.name or "").lower()) in core.INSTALL_MODES))
+        del_over = self.cfg.get("delete_policy_map") or {}
+        n_del_over = sum(1 for it in rel if (del_over.get((it.name or "").lower()) in core.DELETE_POLICIES))
         # 说明要和「程序」页的总数对得上：那边是全部扫描结果，这里只有需要
         # 替换文件的 Release 程序，Git 仓库走 clone/pull，不吃这些策略。
         extra = []
@@ -2708,7 +2758,7 @@ class StrategyPage(QWidget):
         tail = ("（另外 " + "，".join(extra) + "，不受这些策略影响）") if extra else ""
         self.prog_hint.setText(
             f"共 {len(rel)} 个 Release 程序按这里的默认策略（{g_lbl}）替换文件{tail}，"
-            f"其中 {n_over} 个单独设过策略；"
+            f"其中 {n_over} 个单独设过策略、{n_del_over} 个单独设过删除方式；"
             "在「程序」页点策略徽章或右键「更新策略…」修改。")
 
     def _on_prog_mode(self, name: str, mode: str, combo=None) -> None:
