@@ -74,7 +74,7 @@ app.py ──> pages.py ──> widgets.py ──> theme.py / backdrop.py
 | `/releases/latest` 404 回退 `releases?per_page=20`：先找正式版，全无才取最新预发布并给所有提前 return 分支拼 `premark` | `core.py:2715 _scan_release()` |
 | `Engine.install_mode_for(name)` 是安装策略唯一取值入口（单程序覆盖 > 全局）；`incremental_over()` 绝不删除任何文件，依赖解压还原 mtime | `core.py:2550`、`core.py:4223`、`core.py:3972 extract_archive()` |
 | 解压后 `locate_root(anchor)` 必须命中 anchor，否则中止且不动原目录；任何异常回滚备份、不写 `records`、不标 `latest` | `core.py:4053`、`core.py:3191 _update_release()` |
-| 手动标记在 `config.json`，更新结果在 `records.json`：更新成功必须 `set_manual_version(it.name, "")`，扫描时还要做「记录比标记新 → 清标记」自愈；两处写配置走 `Engine._cfg_lock` | `core.py:2139 set_manual_version()`、`core.py:2715 _scan_release()` |
+| 手动标记在 `config.json`，更新结果在 `records.json`：更新成功必须 `set_manual_version(it.name, "")`，扫描时还要做「记录比标记新 → 清标记」自愈；两处写配置走 `Engine._cfg_lock`。跳过版本（v1.6.55）存 `records.skipped`，扫描命中时 `it.status = "skip"`、详情「已跳过此版本（vX.Y.Z）…」；`update_all` / `silent_update_all` 只挑 `update/unknown`，skip 项不会被批量更新 | `core.py:2139 set_manual_version()`、`core.py:2715 _scan_release()`、`Engine.skip_version()/unskip_version()` |
 | 离线快照两条路都要刷新：`apply_snapshot()` 用 `records.versions` 纠正过期快照；更新/撤销收尾 `save_snapshot()`；新增需离线还原的 `Item` 字段必须进 `SNAP_FIELDS` | `core.py:2303 SNAP_FIELDS` / `:2318 apply_snapshot()`、`app.py:1712 _on_update_all_done()` |
 | 排除项 `normalize_exclude()` 一律折叠为小写相对路径，`Excludes.hit()` 沿祖先链比前缀；不再按 basename 到处匹配；从根外起步的枚举要显式传 `excl=` | `core.py:3546` / `:3568` / `:3666` |
 | 导航按 `_NAV_ORDER`（home/programs/strategy/settings）定位，不硬编码 stack index；带任务指令的 CLI 绕开「当天已检查」闸门，忙时排队不并发，转发前去掉 `quit_after` | `app.py:35 _NAV_ORDER` / `:1169 _run_cli_action()` / `:2037 main()` |
@@ -103,7 +103,7 @@ app.py ──> pages.py ──> widgets.py ──> theme.py / backdrop.py
 | --- | --- | --- |
 | `config.user.json` | `save_config()` 写稀疏用户层（唯一权威）；`load_config()` 读 | 坏 JSON → 另存 `.corrupt`、回落 `default_config()`；用户 map（`install_mode_map` / `preserve_map` / `manual_versions`）非 dict 时 `_user_map_or_set()` 置空修复 |
 | `config.json` | `save_config()` 写展开层（兼容老版本/人工查看）；加载时**不读** | 仅当 `config.user.json` 不存在时作为老安装迁移来源；坏 JSON 另存 `.corrupt` |
-| `records.json` | `Engine` 写 `versions` / `updated_at` / `last_check` / `snapshot` | 损坏副本另存 `records.json.corrupt`；启动 `apply_snapshot()` 用 `records.versions` 纠正过期快照；`SNAP_FIELDS` 白名单决定离线还原字段 |
+| `records.json` | `Engine` 写 `versions` / `updated_at` / `last_check` / `snapshot` / `skipped`（v1.6.55：`{记录键: 版本号}`，右键「跳过此版本」写入） | 损坏副本另存 `records.json.corrupt`；启动 `apply_snapshot()` 用 `records.versions` 纠正过期快照；`SNAP_FIELDS` 白名单决定离线还原字段；`skipped` 非法类型在 `_load_records` 规范化为 `{}`，远端出现更高版本时 `_scan_release` 自动 pop 解除 |
 | `config_backups/` | `_backup_config_file()` 写 `config-*` 与 `userlayer-*` | 按分钟去重；**保留 7 天内全部 + 400 份数量兜底**（不是 20 份） |
 | `config.save.log` | `save_config()` 追加审计（时间 / pid / 关键项计数 / MERGED） | 600/200 行截断；绝不写 webhook 与密钥 |
 | `crash.log` | `_excepthook()` 写 Qt 槽异常 | 60 秒同类合并 + 600 行绝对兜底 |
@@ -281,7 +281,7 @@ app.py  ──>  pages.py  ──>  widgets.py ──> theme.py / backdrop.py
 
 **安装 / 回滚（`Engine._update_release`）**
 `extract_archive()` → `locate_root()` 用 `anchor` 定位程序根目录（**解压后必须命中 anchor，否则中止且不动原目录**）→ `backup_dir()` 备份 → `_install_with_retry()` 按 `Engine.install_mode_for(it.name)`（单程序覆盖优先，否则全局）分派：`clean` → `clean_replace(preserve)`；`overwrite` → `copy_over([])`；`wipe` → `clean_replace([])`（连保留目录也清）；`incremental` → `incremental_over()`（只写更新/缺失文件，从不删除）→ **成功分支清掉 `manual_versions` 里的过期标记、复位 `local_manual`** → `records.versions` 写 `it.remote` → `_stamp_update()` 写 records。两者都走 `should_preserve(name, is_dir, preserve)`：v1.6.10 起只匹配**第一层文件夹**且「名字含关键词即保留」（`preserve_keywords()` 小写去重），文件不参与、不递归深层；`__MACOSX` / `.DS_Store` / `_updater_undo.json` 仍单独跳过。
-`retry_on_locked` 时用 `_wait_for_process_close()` / `_install_with_retry()` 每 3 秒重试，超时行按钮变「重试」，**不误标「已最新」**。任何异常回滚到备份，**绝不写 records、不标 latest**；撤销走 `undo_update()`，不要把 `_updater_undo.json` 拷回程序目录。
+`retry_on_locked` 时用 `_wait_for_process_close()` / `_install_with_retry()` 每 3 秒重试，超时行按钮变「重试」，**不误标「已最新」**。任何异常回滚到备份（v1.6.55 起回滚遇文件占用最多重试 3 次、间隔 1 秒；无备份写「（未开启备份，无法自动回滚）」、回滚彻底失败写「请手动点撤销上次更新」），**绝不写 records、不标 latest**；撤销走 `undo_update()`，不要把 `_updater_undo.json` 拷回程序目录。
 
 ## 8. 关键不变量与已知坑（改动前必读）
 
