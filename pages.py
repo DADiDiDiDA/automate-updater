@@ -60,6 +60,7 @@ class _DingTestWorker(QThread):
 
 import autostart
 import core
+import diag
 
 
 class _TokenCheckWorker(QThread):
@@ -428,6 +429,7 @@ class HomePage(QWidget):
     scan_requested = Signal()
     cancel_requested = Signal()
     update_all = Signal()
+    rollback_all = Signal()
     row_update = Signal(str)
     row_open = Signal(str)
     row_bind = Signal(str)
@@ -478,7 +480,19 @@ class HomePage(QWidget):
         self.update_btn.clicked.connect(self.update_all.emit)
         self.update_btn.setEnabled(False)
 
+        # 一键回滚上一版（v1.6.57）：把有备份的程序全部还原到更新前状态
+        self.undo_btn = QPushButton("回滚上次更新")
+        self.undo_btn.setObjectName("ghost")
+        self.undo_btn.setCursor(Qt.PointingHandCursor)
+        self.undo_btn.setFixedHeight(34)
+        self.undo_btn.setMinimumWidth(116)
+        self.undo_btn.setToolTip(
+            "一键把所有能还原的程序恢复到更新前的备份\n（相当于逐个右键「撤销上次更新」，无备份的程序自动跳过）")
+        self.undo_btn.clicked.connect(self.rollback_all.emit)
+        self.undo_btn.setEnabled(False)
+
         top.addWidget(self.scan_btn)
+        top.addWidget(self.undo_btn)
         top.addWidget(self.update_btn)
         h.addLayout(top)
 
@@ -523,6 +537,26 @@ class HomePage(QWidget):
         lay.addWidget(self.list, 1)
 
         self._running = False
+        self._rollback_provider = None
+        self._rollback_count = 0
+
+    def set_rollback_provider(self, fn) -> None:
+        """注册「可回滚程序数量」的查询函数：每次刷新统计时自动更新回滚按钮。"""
+        self._rollback_provider = fn
+        self.refresh_rollback()
+
+    def refresh_rollback(self) -> None:
+        """更新「回滚上次更新」按钮的文字与可用状态。"""
+        n = 0
+        if callable(self._rollback_provider):
+            try:
+                n = int(self._rollback_provider() or 0)
+            except Exception:
+                n = 0
+        self._rollback_count = max(0, n)
+        self.undo_btn.setText(
+            f"回滚上次更新（{self._rollback_count}）" if self._rollback_count else "回滚上次更新")
+        self.undo_btn.setEnabled(self._rollback_count > 0 and not self._running)
 
     # ---------- 交互 ----------
     def _on_scan_clicked(self) -> None:
@@ -549,6 +583,7 @@ class HomePage(QWidget):
         else:
             self.progress.set_indeterminate(False)
             self.scan_hint.setVisible(False)
+        self.refresh_rollback()
 
     def set_items(self, items) -> None:
         self.list.set_items(items)
@@ -575,6 +610,7 @@ class HomePage(QWidget):
         self.tile_time.set_values(self.last_scan_time or "—")
         self.update_btn.setText(f"全部更新（{upd}）" if upd else "全部更新")
         self.update_btn.setEnabled(upd > 0 and not self._running)
+        self.refresh_rollback()
         if self._running:
             return
         if not items:
@@ -2253,6 +2289,7 @@ class SettingsPage(QWidget):
                   self._small_btn("打开", lambda: core.open_in_explorer(core.config_dir())))
         self._row(lay, "save", "备份目录", "覆盖前的旧版本都留在这里",
                   self._small_btn("打开", self._open_backup))
+        self._row(lay, "folder", "日志与诊断", diag.log_dir(), self._diag_buttons())
         self._row(lay, "check", "便携模式", "配置与备份都在 exe 同目录，整个文件夹可随意移动")
         self._row(lay, "apps", "快捷键",
                   "Ctrl+1/2/3 切换页面　F5 重新检查　右键程序行可绑定仓库 / 排除文件夹")
@@ -2270,6 +2307,34 @@ class SettingsPage(QWidget):
         target = os.path.join(roots[0], "Cache", "_backup") if roots else "."
         os.makedirs(target, exist_ok=True)
         core.open_in_explorer(target)
+
+    def _diag_buttons(self) -> QWidget:
+        """关于页「日志与诊断」行的两个按钮（v1.6.57）。"""
+        box = QWidget()
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        b_dir = self._small_btn("打开日志目录", lambda: diag.open_log_dir())
+        b_dir.setToolTip("打开崩溃日志、运行错误日志与配置保存日志所在目录")
+        lay.addWidget(b_dir)
+        b_exp = self._small_btn("导出诊断包", self._export_diag)
+        b_exp.setToolTip("最近 7 天日志 + 脱敏后的配置摘要打成 zip，便于反馈问题")
+        lay.addWidget(b_exp)
+        return box
+
+    def _export_diag(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出诊断包", diag.default_export_path(), "ZIP 压缩包 (*.zip)")
+        if not path:
+            return
+        if not path.lower().endswith(".zip"):
+            path += ".zip"
+        try:
+            out = diag.collect(path)
+        except Exception as e:
+            QMessageBox.warning(self, "导出失败", "没能生成诊断包：%s" % e)
+            return
+        QMessageBox.information(self, "已导出诊断包", out)
 
     # ---------- 主题刷新 ----------
     def refresh_theme(self) -> None:
@@ -2427,6 +2492,14 @@ class StrategyPage(QWidget):
 
         # ---- 检查调度（v1.6.14）----
         self._group(g, "检查调度")
+        # 预发布版本通道（v1.6.57）：开启后把 GitHub pre-release 也纳入更新候选
+        self.pre_toggle = ToggleSwitch(
+            bool((self.cfg.get("update") or {}).get("prerelease", False)))
+        self.pre_toggle.toggled.connect(self._save_prerelease)
+        self._row(g, "rocket", "接收预发布版本",
+                  "开启后检查更新时把 GitHub 的预发布版（pre-release）也纳入候选，按发布时间取最新；"
+                  "关闭时仍优先正式版（只有仓库完全没有正式版时才使用预发布版）",
+                  self.pre_toggle)
         self.scan_workers_spin = NumberStepper(
             int(self.cfg.get("update", {}).get("scan_workers", core.SCAN_WORKERS_DEFAULT)),
             core.SCAN_WORKERS_MIN, core.SCAN_WORKERS_MAX, 1, " 个", 108)
@@ -2583,6 +2656,10 @@ class StrategyPage(QWidget):
     # ---------- 检查调度 / 超时 / 重试 / 备份 ----------
     def _save_scan_workers(self, *_):
         self.cfg.setdefault("update", {})["scan_workers"] = int(self.scan_workers_spin.value())
+        self.config_changed.emit()
+
+    def _save_prerelease(self, *_):
+        self.cfg.setdefault("update", {})["prerelease"] = bool(self.pre_toggle.isChecked())
         self.config_changed.emit()
 
     def _save_timeout(self, *_):

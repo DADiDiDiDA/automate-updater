@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.56"
+APP_VERSION = "1.6.57"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -337,7 +337,8 @@ def default_config() -> dict:
         # scan_workers：同时联网检查的程序数（默认 3，逐个错峰启动，1 = 严格排队）
         "update": {"timeout_min": 10, "install_mode": DEFAULT_INSTALL_MODE,
                    "retry_on_locked": True, "retry_wait_min": 5,
-                   "scan_workers": SCAN_WORKERS_DEFAULT},
+                   "scan_workers": SCAN_WORKERS_DEFAULT,
+                   "prerelease": False},          # 是否把 GitHub 预发布版纳入更新候选
         "background": {
             "close_to_tray": True,           # 关闭窗口时最小化到托盘
             "run_at_startup": False,         # 开机自启（后台静默）
@@ -427,6 +428,8 @@ def _normalize(cfg: dict) -> dict:
             SCAN_WORKERS_MAX, int(u.get("scan_workers") or SCAN_WORKERS_DEFAULT)))
     except Exception:
         u["scan_workers"] = SCAN_WORKERS_DEFAULT
+    # v1.6.57：预发布版本通道（默认关闭，保持只跟正式版；打开后连 pre-release 一起检查）
+    u["prerelease"] = bool(u.get("prerelease", False))
     # v1.6.10：默认保留名单改了（删 data/logs/3rdparty、加 settings），并且改成
     # 关键词匹配。老配置里存着完整旧名单，不迁移的话这三个会跑到「其他关键词」
     # 输入框里、settings 反而不会出现。只替换旧默认值，用户自己填的关键词原样保留。
@@ -805,6 +808,57 @@ def norm_hhmm(v) -> str:
     if h > 23 or mi > 59:
         return ""
     return f"{h:02d}:{mi:02d}"
+
+
+def pick_release(rels, allow_pre: bool = False):
+    """从 /releases 列表挑选目标发布（忽略草稿；全是草稿返回 None）。
+
+    allow_pre=False：优先正式版（旧行为：预发布不顶掉稳定版），一个正式版都没有
+                     时才取最新的预发布；
+    allow_pre=True ：正式版与预发布版一起参与，按发布时间取最新的一个。
+    列表本身按时间倒序；时间相同或缺失时保持原有顺序。
+    """
+    cands = [r for r in (rels or []) if isinstance(r, dict) and not r.get("draft")]
+    if not cands:
+        return None
+    if not allow_pre:
+        return next((r for r in cands if not r.get("prerelease")), cands[0])
+
+    def _ts(r):
+        return str(r.get("published_at") or r.get("created_at") or "")
+
+    best = cands[0]
+    best_t = _ts(best)
+    for r in cands[1:]:
+        t = _ts(r)
+        if t and (not best_t or t > best_t):
+            best, best_t = r, t
+    return best
+
+
+def daily_due(bg: dict, now=None) -> bool:
+    """每日定时检查此刻是否应当执行（v1.6.57）。
+
+    「已到设定时刻且今天还没查过」即返回 True——不再要求恰好等于那一分钟，
+    所以程序启动晚了、或那一刻忙别的错过了，之后都会自动补跑一次。
+    now 可为 None（当前时间）/ struct_time / 时间戳。
+    """
+    bg = bg if isinstance(bg, dict) else {}
+    want = norm_hhmm(bg.get("daily_check_time"))
+    if not want:
+        return False
+    if now is None:
+        st = time.localtime()
+    elif isinstance(now, time.struct_time):
+        st = now
+    else:
+        try:
+            st = time.localtime(float(now))
+        except (TypeError, ValueError, OverflowError, OSError):
+            st = time.localtime()
+    if str(bg.get("last_daily_check") or "").strip() == time.strftime("%Y-%m-%d", st):
+        return False
+    return time.strftime("%H:%M", st) >= want
 
 
 def daily_state(cfg: dict) -> dict:
@@ -2913,12 +2967,56 @@ class Engine:
         errs: list = []
         premark = ""
         token = str(self.cfg.get("github_token") or "").strip()
-        latest = http_json(f"https://api.github.com/repos/{it.repo}/releases/latest", prox,
-                           self.top_mirrors(6), deadline=time.time() + 45, err_out=errs,
-                           token=token,
-                           validate=lambda d: isinstance(d, dict)
-                           and bool(str(d.get("tag_name") or "").strip()))
-        if not latest:
+        allow_pre = bool((self.cfg.get("update") or {}).get("prerelease", False))
+        latest = None
+        if allow_pre:
+            # 预发布版本通道（v1.6.57）：直接查发布列表，把 pre-release 也当作候选，
+            # 正式版与预发布版一起按发布时间取最新
+            rels_errs: list = []
+            rels = http_json(f"https://api.github.com/repos/{it.repo}/releases?per_page=30",
+                             prox, self.top_mirrors(6), deadline=time.time() + 45,
+                             err_out=rels_errs, token=token,
+                             validate=lambda d: isinstance(d, list))
+            if rels is None:
+                it.status = "error"
+                if "HTTP 404" in rels_errs:
+                    if token:
+                        it.detail = (f"查询 {it.repo} 失败：仓库不存在，或当前 Token "
+                                     "无权访问该私有仓库（GitHub 返回 404）")
+                    else:
+                        it.detail = (f"查询 {it.repo} 失败：仓库不存在"
+                                     "（私有仓库需填写有权限的 Token）")
+                elif "MIRROR404" in rels_errs:
+                    it.detail = (f"查询 {it.repo} 失败：加速镜像返回 404，且无法直连"
+                                 " GitHub 官方接口（可能仓库不存在，或当前网络访问不了"
+                                 " api.github.com；可在设置里点「检测有效性」确认）")
+                elif "响应格式异常" in rels_errs:
+                    it.detail = "发布列表格式异常（镜像返回了非预期内容）"
+                else:
+                    it.detail = f"查询 {it.repo} 失败（网络不可达或全部线路超时）"
+                return it
+            if not isinstance(rels, list):
+                rels = []
+            rels = [r for r in rels if isinstance(r, dict)]
+            if not rels:
+                it.status = "error"
+                it.detail = (f"{it.repo} 没有任何 Release 发布"
+                             "（可能只提供 Git 源码/标签，或尚未发版）")
+                return it
+            latest = pick_release(rels, allow_pre=True)
+            if latest is None:
+                it.status = "error"
+                it.detail = "该仓库只有草稿，未纳入检查"
+                return it
+            if latest.get("prerelease"):
+                premark = "　· 预发布版"
+        else:
+            latest = http_json(f"https://api.github.com/repos/{it.repo}/releases/latest", prox,
+                               self.top_mirrors(6), deadline=time.time() + 45, err_out=errs,
+                               token=token,
+                               validate=lambda d: isinstance(d, dict)
+                               and bool(str(d.get("tag_name") or "").strip()))
+        if not allow_pre and not latest:
             # latest 404 不一定是「官方直连」才拿得到：直连 api.github.com 不通时，
             # 镜像返回的 404（MIRROR404）同样要触发 /releases 列表回退，否则
             # 全是预发布版的仓库（MaaPetit 类）会被误判成「网络不可达」。
@@ -2969,10 +3067,7 @@ class Engine:
                     return it
                 # 列表按时间倒序：先找正式版（预发布不顶掉稳定版）；一个正式版都没有
                 # 才取最新的预发布——用户绑定了这个仓库就是要跟它的更新
-                latest = next((r for r in rels
-                               if not r.get("draft") and not r.get("prerelease")), None)
-                if latest is None:
-                    latest = next((r for r in rels if not r.get("draft")), None)
+                latest = pick_release(rels, allow_pre=False)
                 if latest is None:
                     it.status = "error"
                     it.detail = "该仓库只有草稿，未纳入检查"
@@ -3627,6 +3722,85 @@ class Engine:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def find_undo_backup(self, it: Item) -> str:
+        """查找该程序最近一次可用的备份目录（按 manifest 核对归属）；没有返回空串。
+
+        查找顺序与 backup_dir 的落盘位置一致：it.archived（本次会话刚备份）→
+        程序目录同级 Cache/_backup → 配置目录 backups（Cache 不可写时的回退位置）。
+        同名/同前缀程序的备份靠 _updater_manifest.json 的 target 字段排除。
+        """
+        target_norm = os.path.normcase(os.path.realpath(it.path))
+
+        def _mt(p: str) -> float:
+            try:
+                return os.path.getmtime(p)
+            except OSError:
+                return 0.0          # 备份刚好被清理软件删了：排最后，不炸
+
+        cands = []
+        if it.archived and os.path.isdir(it.archived):
+            cands.append(it.archived)
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", it.name)
+        cache = os.path.join(os.path.dirname(it.path.rstrip(os.sep)), "Cache", "_backup")
+        extra = os.path.join(config_dir(), "backups")
+        dirs = [cache] if os.path.normcase(cache) == os.path.normcase(extra) else [cache, extra]
+        for d in dirs:
+            try:
+                found = glob.glob(os.path.join(d, safe + "_*"))
+            except Exception:
+                found = []
+            cands += sorted(found, key=_mt, reverse=True)
+        for c in cands:
+            if not os.path.isdir(c):
+                continue
+            mf = os.path.join(c, "_updater_manifest.json")
+            if os.path.exists(mf):
+                try:
+                    with open(mf, encoding="utf-8") as f:
+                        owner = (json.load(f).get("target") or "")
+                    if owner and os.path.normcase(owner) != target_norm:
+                        continue
+                except Exception:
+                    continue
+            return c
+        return ""
+
+    def undo_candidates(self, items) -> list:
+        """可一键回滚的程序：非 Git、当前不在更新中、且存在可用备份。"""
+        out = []
+        for it in items or []:
+            try:
+                if getattr(it, "kind", "") == "git":
+                    continue
+                if getattr(it, "state", "") == "running":
+                    continue
+                if self.find_undo_backup(it):
+                    out.append(it)
+            except Exception:
+                continue
+        return out
+
+    def undo_many(self, items, on_item=None, on_progress=None) -> list:
+        """一键回滚上一版：逐个把有备份的程序还原到更新前状态，返回结果列表。
+
+        单个程序失败不影响其它程序；每个程序完成后通过 on_item 回调（GUI 逐行刷新）。
+        """
+        results = []
+        for it in items or []:
+            try:
+                res = self.undo_update(it, on_progress=on_progress)
+            except Exception as e:
+                it.state, it.status = "failed", "error"
+                it.detail = f"撤销异常：{type(e).__name__}: {e}"
+                res = it
+            results.append(res)
+            if on_item:
+                try:
+                    on_item(res)
+                except Exception:
+                    pass
+        return results
+
     def undo_update(self, it: Item, on_progress=None) -> Item:
         """撤销上次更新：把最近一次备份还原回程序目录。"""
         with self._lock_for(it.path):
@@ -3642,37 +3816,7 @@ class Engine:
 
         it.state = "running"
         pr(0.1, "查找备份")
-        target_norm = os.path.normcase(os.path.realpath(it.path))
-        cands = []
-        if it.archived and os.path.isdir(it.archived):
-            cands.append(it.archived)
-        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", it.name)
-        cache = os.path.join(os.path.dirname(it.path.rstrip(os.sep)), "Cache", "_backup")
-
-        def _mt(p: str) -> float:
-            try:
-                return os.path.getmtime(p)
-            except OSError:
-                return 0.0          # 备份刚好被清理软件删了：排最后，不炸
-
-        cands += sorted(glob.glob(os.path.join(cache, safe + "_*")),
-                        key=_mt, reverse=True)
-        # 按 manifest 核对备份归属：跳过不属于本程序（同名/同前缀碰撞）的备份
-        bk = ""
-        for c in cands:
-            if not os.path.isdir(c):
-                continue
-            mf = os.path.join(c, "_updater_manifest.json")
-            if os.path.exists(mf):
-                try:
-                    with open(mf, encoding="utf-8") as f:
-                        owner = (json.load(f).get("target") or "")
-                    if owner and os.path.normcase(owner) != target_norm:
-                        continue
-                except Exception:
-                    continue
-            bk = c
-            break
+        bk = self.find_undo_backup(it)
         if not bk:
             it.state, it.status = "failed", "error"
             it.detail = "没有可用的备份，无法撤销（备份关闭或从未更新过）"

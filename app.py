@@ -217,6 +217,32 @@ class UndoWorker(QThread):
             self.done.emit(res)
 
 
+class UndoAllWorker(QThread):
+    """一键回滚上一版（v1.6.57）：逐个把有备份的程序还原到更新前状态。"""
+
+    item_done = Signal(object)
+    done = Signal(list)
+
+    def __init__(self, engine: core.Engine, items):
+        super().__init__()
+        self.engine = engine
+        self.items = items
+
+    def run(self):
+        try:
+            results = self.engine.undo_many(
+                self.items, on_item=lambda res: self.item_done.emit(res))
+        except Exception as e:
+            results = []
+            for it in self.items:
+                it.state = "failed"
+                it.status = "error"
+                it.detail = f"回滚异常：{type(e).__name__}: {e}"
+                results.append(it)
+        finally:
+            self.done.emit(results)
+
+
 
 
 class MirrorWorker(QThread):
@@ -488,6 +514,7 @@ class MainWindow(QWidget):
         self._last_upd_sig = None   # 上次弹过通知的待更新名单，避免重复弹窗
         self._pending_updates: list = []   # 更新任务运行中点「更新」的待更新队列
         self._undo_worker = None
+        self._undo_all_worker = None      # 一键回滚上一版（v1.6.57）
         self._background_update = start_hidden
         self._quitting = False
         self._dragging = False
@@ -677,6 +704,8 @@ class MainWindow(QWidget):
         self.page_home.row_repo.connect(self.open_item_repo)
         self.page_home.row_mark.connect(self.mark_version)
         self.page_home.row_undo.connect(self.undo_update)
+        self.page_home.rollback_all.connect(self.rollback_all)
+        self.page_home.set_rollback_provider(self._rollback_count)
         self.page_home.row_skip.connect(self.toggle_skip_version)
         self.page_home.row_preserve.connect(self.edit_preserve)
         self.page_home.row_asset.connect(self.edit_asset)
@@ -1176,16 +1205,15 @@ class MainWindow(QWidget):
 
     def _on_daily_tick(self) -> None:
         bg = self.cfg.get("background") or {}
-        want = core.norm_hhmm(bg.get("daily_check_time"))
-        if not want:
+        # v1.6.57：「已到设定时刻且今天还没查过」即执行（不再要求恰好那一分钟），
+        # 启动晚了或那一分钟正忙错过，都会自动补跑一次
+        if not core.daily_due(bg):
             return
-        now = time.strftime("%H:%M")
-        if now != want:
-            return
-        if (bg.get("last_daily_check") or "") == core._today():
-            return  # 当天已查过
         if (self.scan_worker and self.scan_worker.isRunning()) or \
-                (self.update_worker and self.update_worker.isRunning()):
+                (self.update_worker and self.update_worker.isRunning()) or \
+                (self._undo_worker and self._undo_worker.isRunning()) or \
+                (self._undo_all_worker and self._undo_all_worker.isRunning()) or \
+                self._cli_busy():
             return  # 忙碌中推迟到下一分钟再试
         bg["last_daily_check"] = core._today()
         core.save_config(self.cfg)
@@ -1241,7 +1269,8 @@ class MainWindow(QWidget):
             return True
         return bool((self.scan_worker and self.scan_worker.isRunning()) or
                     (self.update_worker and self.update_worker.isRunning()) or
-                    (self._undo_worker and self._undo_worker.isRunning()))
+                    (self._undo_worker and self._undo_worker.isRunning()) or
+                    (self._undo_all_worker and self._undo_all_worker.isRunning()))
 
     def _run_cli_action(self) -> None:
         """执行队首的命令行任务；已有任务在跑就先留在队列里，不并发抢同一批 items。"""
@@ -1372,7 +1401,7 @@ class MainWindow(QWidget):
         try:
             # 撤销不可取消，必须等它真正结束；其余线程请求取消后等待，超时也不静默放行
             for name in ("scan_worker", "update_worker",
-                         "_probe_worker", "_undo_worker", "_nodes_worker"):
+                         "_probe_worker", "_undo_worker", "_undo_all_worker", "_nodes_worker"):
                 w = getattr(self, name, None)
                 if w is not None and hasattr(w, "isRunning") and w.isRunning():
                     if not w.wait(8000):
@@ -1438,6 +1467,15 @@ class MainWindow(QWidget):
         打开就跑一遍「内置测速 → 拉社区节点 → 全量测速 → 查更新」，其中三个准备
         步骤分别由网络页那两个开关控制；当天已跑过就只展示上次的结论。
         """
+        # v1.6.57：错过的每日定时检查在启动时补跑——如果接下来本来就要做启动检查，
+        # 直接把它算作今天的定时检查（避免紧接着再单独查一遍）
+        bg = self.cfg.setdefault("background", {})
+        if core.daily_due(bg):
+            bg["last_daily_check"] = core._today()
+            try:
+                core.save_config(self.cfg)
+            except Exception:
+                pass
         if not self.items:
             self._load_cached_items()
         last = self.engine.records.get("last_scan", "—") or "—"
@@ -1479,7 +1517,8 @@ class MainWindow(QWidget):
             if not silent:
                 self.toast.show_text("正在更新程序，等更新结束后再检查", ok=False)
             return
-        if self._undo_worker and self._undo_worker.isRunning():
+        if (self._undo_worker and self._undo_worker.isRunning()) or \
+                (self._undo_all_worker and self._undo_all_worker.isRunning()):
             if not silent:
                 self.toast.show_text("正在撤销更新，等结束后再检查", ok=False)
             return
@@ -1726,7 +1765,8 @@ class MainWindow(QWidget):
             # 用户手动点更新时别和扫描抢同一批 items；自动更新走另一条路径不受影响
             self.toast.show_text("正在检查新版本，等检查结束后再更新", ok=False)
             return
-        if self._undo_worker and self._undo_worker.isRunning():
+        if (self._undo_worker and self._undo_worker.isRunning()) or \
+                (self._undo_all_worker and self._undo_all_worker.isRunning()):
             self.toast.show_text("正在撤销更新，等结束后再更新", ok=False)
             return
         if self.update_worker and self.update_worker.isRunning():
@@ -1934,8 +1974,9 @@ class MainWindow(QWidget):
         if (self.update_worker and self.update_worker.isRunning()) or self._pending_updates:
             self.toast.show_text("有更新任务进行中，等结束后再撤销", ok=False)
             return
-        if self._undo_worker and self._undo_worker.isRunning():
-            self.toast.show_text("已有一个撤销任务在进行中", ok=False)
+        if (self._undo_worker and self._undo_worker.isRunning()) or \
+                (self._undo_all_worker and self._undo_all_worker.isRunning()):
+            self.toast.show_text("已有撤销/回滚任务在进行中", ok=False)
             return
         self.toast.show_text(f"正在把 {it.name} 还原到更新前的备份…")
         it.state = "running"            # 立即在 GUI 线程置 running，禁用相关操作
@@ -1968,6 +2009,85 @@ class MainWindow(QWidget):
                 self.engine.save_snapshot(self.items)
             except Exception:
                 pass
+
+    def _rollback_count(self) -> int:
+        """当前可一键回滚的程序数量（有可用备份、且不在更新中的非 Git 程序）。"""
+        try:
+            return len(self.engine.undo_candidates(getattr(self, "items", []) or []))
+        except Exception:
+            return 0
+
+    def rollback_all(self) -> None:
+        """一键回滚上一版：把所有有备份的程序还原到更新前的状态（v1.6.57）。"""
+        if (self.scan_worker and self.scan_worker.isRunning()) or \
+                (self.update_worker and self.update_worker.isRunning()) or \
+                self._pending_updates:
+            self.toast.show_text("有检查或更新任务进行中，等结束后再回滚", ok=False)
+            return
+        if (self._undo_worker and self._undo_worker.isRunning()) or \
+                (self._undo_all_worker and self._undo_all_worker.isRunning()):
+            self.toast.show_text("已有撤销/回滚任务在进行中", ok=False)
+            return
+        cands = self.engine.undo_candidates(getattr(self, "items", []) or [])
+        if not cands:
+            self.toast.show_text("没有可回滚的程序（备份已关闭或从未更新过）", ok=False)
+            return
+        names = "、".join(it.name for it in cands[:6]) + ("…" if len(cands) > 6 else "")
+        if QMessageBox.question(
+                self, "回滚上次更新",
+                f"将把以下 {len(cands)} 个程序恢复到更新前的备份版本：\n{names}\n\n"
+                "回滚会用备份覆盖这些程序当前的文件，确定继续？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.toast.show_text(f"正在回滚 {len(cands)} 个程序到更新前版本…")
+        for it in cands:
+            it.state = "running"
+            self.page_home.update_item(it)
+            self.progs_list.update_item(it)
+        self.page_home.refresh_rollback()
+        self._undo_all_worker = UndoAllWorker(self.engine, cands)
+        self._undo_all_worker.item_done.connect(self._on_rollback_item)
+        self._undo_all_worker.done.connect(self._on_rollback_done)
+        self._undo_all_worker.finished.connect(self._drain_cli_pending)
+        self._undo_all_worker.start()
+
+    def _on_rollback_item(self, it) -> None:
+        if getattr(self, "_quitting", False):
+            return
+        for i, old in enumerate(self.items):
+            if old.key == it.key:
+                self.items[i] = it
+                break
+        self.page_home.update_item(it)
+        self.progs_list.update_item(it)
+
+    def _on_rollback_done(self, results) -> None:
+        results = list(results or [])
+        if getattr(self, "_quitting", False):
+            return
+        for it in results:
+            for i, old in enumerate(self.items):
+                if old.key == it.key:
+                    self.items[i] = it
+                    break
+            self.page_home.update_item(it)
+            self.progs_list.update_item(it)
+        self.page_home.refresh_stats()
+        if not results:
+            self.toast.show_text("没有可回滚的程序", ok=False)
+            return
+        ok = sum(1 for it in results if getattr(it, "state", "") != "failed")
+        bad = len(results) - ok
+        try:
+            # 回滚改变了本地版本，刷新快照，避免重启后按旧快照显示「已最新」
+            self.engine.save_snapshot(self.items)
+        except Exception:
+            pass
+        if bad:
+            self.toast.show_text(f"回滚完成：成功 {ok} 个，失败 {bad} 个（失败原因见程序行提示）",
+                                 ok=False)
+        else:
+            self.toast.show_text(f"已回滚 {ok} 个程序到更新前的版本")
 
     def edit_preserve(self, key: str) -> None:
         """右键「更新时保留的文件夹」：按程序单独指定覆盖安装时保留的目录。"""

@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)，实测待办与边界见 [BACKLOG.md](BACKLOG.md)。
-> 代码事实核对基线：`core.py:45 APP_VERSION = "1.6.56"`。
+> 代码事实核对基线：`core.py:45 APP_VERSION = "1.6.57"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -51,6 +51,8 @@ app.py ──> pages.py ──> widgets.py ──> theme.py / backdrop.py
 | --- | --- | --- |
 | `core.py` | 纯逻辑 | `BUILTIN_PROGRAMS`（8 款内置精确规则，含 BetterPetitPlanet `subdir`）、`default_config()` / `_normalize()` / `load_config()` `:937` / `save_config()` `:1096` / `config_delta()` `:849`；`Item` `:2001`、`Engine` `:2067`；`download()` `:1701`、`_norm_digest()` `:1865`、`http_json()` `:1605`、`http_get_official()` `:1305`、`check_github_token()` `:1404`、`sync_nodes()` `:1510`、`send_dingtalk_raw()` `:3487`；`normalize_exclude()` `:3546`、`Excludes` `:3568`、`extract_archive()` `:3972`、`locate_root()` `:4053`、`backup_dir()` `:4310`、四种覆盖函数 `:4145`–`:4223`、`cleanup_dlcache()` `:203`、`cleanup_runtime()` `:251` |
 | `app.py` | 应用 | 5 个 worker `:117`/`:159`/`:197`/`:222`/`:239`；`MainWindow` `:466`（`_apply_schedule()` `:1101`、`_run_cli_action()` `:1169`、`_shutdown()` `:1284`、`_load_cached_items()` `:1376`、`_on_update_all_done()` `:1712`）；单实例与 `main()` `:2037`、`_excepthook()` `:2206` |
+| `diag.py` | 诊断 | 统一日志目录 `log_dir()`、崩溃钩子写 `crash.log`、`collect()` 导出脱敏诊断包（最近 7 天日志 + 配置摘要）、`open_log_dir()`；不依赖 PySide6 | `log_dir()`、`install_crash_hook()`、`collect()` |
+| `verify_smoke.py` / `check_docs.py` | 开发脚本 | 常驻一键回归冒烟（ruff + 文档一致性 + 发布候选 / 定时判定 / 诊断包纯逻辑）与文档版本一致性校验，不参与打包 | 各文件 main |
 | `pages.py` | 页面 | `HomePage`、`ItemListView`（行级持有 `rows`，不是 `.list`）、`SettingsPage`、`StrategyPage`（`_NAV_ORDER = home/programs/strategy/settings`）、各 `ThemedDialog`、`_DingTestWorker` / `_TokenCheckWorker`、`_date_ord` / `_time_ord` |
 | `widgets.py` | 控件 | 与 daily-checker 同源的通用控件（`NumberStepper`、`WrapLabel`、`ThemedCombo`、`Card`、`Badge`、`ModeChip`、`StatTile`、`ElideLabel`、`ThemedMenu`、`ThemedDialog`） |
 | `theme.py` / `backdrop.py` | 主题 | 3 套皮肤 × 明暗；`tint()` / `flat()` / `scoped()`；玻璃背景实时取景 |
@@ -125,6 +127,7 @@ app.py ──> pages.py ──> widgets.py ──> theme.py / backdrop.py
 
 ```powershell
 pip install PySide6 pillow py7zr pyinstaller
+python verify_smoke.py              # 一键冒烟（约 1 秒）
 python app.py                       # 直接运行
 python app.py --tray                # 后台静默启动（开机自启用这个）
 python -m PyInstaller AutomateUpdater.spec --noconfirm --clean
