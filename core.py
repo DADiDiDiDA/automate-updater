@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.54"
+APP_VERSION = "1.6.55"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -2004,7 +2004,7 @@ class Item:
     kind: str                     # git | release
     path: str
     repo: str = ""
-    status: str = "unknown"       # update | latest | error | skip | unbound | running
+    status: str = "unknown"       # update | latest | error | skip | skipped | unbound | choose | running
     local: str = ""
     remote: str = ""
     detail: str = ""
@@ -2013,6 +2013,7 @@ class Item:
     published: str = ""
     local_size: int = 0            # 本地目录体积（排序用）
     local_manual: bool = False           # 版本号是否由用户手动标记
+    skipped_ver: str = ""          # 用户选择「跳过此版本」时记下的远端版本号
     asset: str = ""
     asset_size: int = 0
     asset_digest: str = ""          # GitHub 提供的 sha256（若有），用于下载后校验内容可信性
@@ -2151,13 +2152,94 @@ class Engine:
             except Exception:
                 pass
 
+    # ---------- 跳过此版本 ----------
+    def skipped_version(self, it) -> str:
+        """该程序当前被跳过的版本号；没有则返回空串。
+
+        存在 records["skipped"]（按记录键存远端版本号），不写进 config：
+        跳过只是对某一次发布的临时选择，换了新版本就自动失效。
+        """
+        sk = self.records.get("skipped")
+        if not isinstance(sk, dict):
+            return ""
+        return str(sk.get(self._record_key(it), "") or "")
+
+    def skip_version(self, it, version: str = "") -> str:
+        """记录「跳过此版本」：该版本发布期间不再提示更新，返回被跳过的版本号。"""
+        ver = str(version or it.remote or "").strip()
+        if not ver:
+            return ""
+        sk = self.records.get("skipped")
+        if not isinstance(sk, dict):
+            sk = self.records["skipped"] = {}
+        sk[self._record_key(it)] = ver
+        it.skipped_ver = ver
+        it.status = "skipped"
+        it.message = ""
+        it.detail = f"已跳过此版本（{ver}），发布新版本后会再次提示"
+        try:
+            self.save_records(update_last_scan=False)
+        except Exception:
+            pass
+        return ver
+
+    def unskip_version(self, it) -> str:
+        """取消「跳过此版本」，并按本地/远端版本重新判定状态；返回被取消的版本号。"""
+        rk = self._record_key(it)
+        sk = self.records.get("skipped")
+        removed = ""
+        if isinstance(sk, dict):
+            removed = str(sk.pop(rk, "") or "")
+            if removed:
+                try:
+                    self.save_records(update_last_scan=False)
+                except Exception:
+                    pass
+        it.skipped_ver = ""
+        if it.status == "skipped":
+            self._status_from_versions(it)
+        return removed
+
+    def _status_from_versions(self, it) -> None:
+        """不联网、只按 local / remote / 已探测到的安装包候选重新判定状态。
+
+        与 _scan_release 末尾的分支口径保持一致（多安装包待选、版本未知、
+        可更新、已最新），供「取消跳过」与快照纠错复用。
+        """
+        remote = str(it.remote or "").strip()
+        local = str(it.local or "").strip()
+        if not remote:
+            it.status = "unknown"
+            it.detail = "已取消跳过此版本，点「重新检查」获取最新版本"
+            return
+        pattern = it.asset_regex or (it.version_spec or {}).get("asset_regex", "")
+        need_choose = (bool(it.asset_options) and not pattern and not it.asset_pick
+                       and (not local or ver_gt(remote, local)))
+        if need_choose:
+            it.status = "choose"
+            it.detail = f"{remote} 有多个安装包，右键选择要下载的文件"
+            return
+        if not local:
+            it.status = "unknown"
+            it.detail = f"本地版本未知，最新 {remote}（可直接更新）"
+            return
+        if ver_gt(remote, local):
+            it.status = "update"
+            it.detail = f"{local} → {remote}"
+        elif ver_gt(local, remote):
+            it.status = "latest"
+            it.detail = f"{local} 已比最新发布 {remote} 新（远端未提供此版本的更新）"
+        else:
+            it.status = "latest"
+            it.detail = f"{local}（最新 {remote}）"
+
     # ---------- 记录 ----------
     @property
     def records_path(self) -> str:
         return os.path.join(config_dir(), "records.json")
 
     def _load_records(self) -> dict:
-        out = {"versions": {}, "update_times": {}, "last_scan": ""}
+        out = {"versions": {}, "update_times": {}, "last_scan": "", "skipped": {}}
         try:
             with open(self.records_path, encoding="utf-8") as f:
                 data = json.load(f)
@@ -2171,7 +2253,8 @@ class Engine:
             except Exception:
                 pass
         # 旧文件可能缺键，后面都是直接 self.records["versions"][name] 索引
-        for k, v in (("versions", {}), ("update_times", {}), ("last_scan", "")):
+        for k, v in (("versions", {}), ("update_times", {}), ("last_scan", ""),
+                     ("skipped", {})):
             if not isinstance(out.get(k), type(v)):
                 out[k] = v
         return out
@@ -2302,7 +2385,8 @@ class Engine:
     # ---------- 上次检查快照 ----------
     SNAP_FIELDS = ("status", "local", "remote", "detail", "published", "local_manual",
                    "local_size", "asset", "asset_size", "asset_digest", "download_url",
-                   "anchor", "updated_at", "notes", "notes_url", "asset_options")
+                   "anchor", "updated_at", "notes", "notes_url", "asset_options",
+                   "skipped_ver")
 
     def save_snapshot(self, items) -> None:
         """把本次检查结果存下来：当天不再重复联网时，界面仍显示上次的结论。"""
@@ -2345,6 +2429,14 @@ class Engine:
                     it.status = "latest"
                     it.detail = f"{rec}（最新 {rem or rec}）"
                 changed = True
+            # 快照说「已跳过此版本」，但跳过记录已被取消或指向别的版本：
+            # 不能继续显示「已跳过」，按版本重新判定，避免离线启动误报。
+            if it.status == "skipped":
+                sk = self.skipped_version(it)
+                if not sk or sk != str(it.remote or "").strip():
+                    it.skipped_ver = sk if sk == str(it.remote or "").strip() else ""
+                    self._status_from_versions(it)
+                    changed = True
             it.scanned = True
             hit += 1
         if changed:
@@ -2897,6 +2989,22 @@ class Engine:
             else:
                 it.detail = f"最新版 {tag} 没有可下载的压缩包"
             return it
+        # 「跳过此版本」：远端最新版正是用户跳过的版本且本地还没装上时，标成 skipped
+        # （不算「需要处理」、不进「全部更新」），发布更新的版本后自动失效并清掉记录。
+        sk = self.skipped_version(it)
+        if sk and sk == tag and (not it.local or ver_gt(tag, it.local)):
+            it.skipped_ver = sk
+            it.status = "skipped"
+            it.detail = f"已跳过此版本（{tag}）{mark}，发布新版本后会再次提示"
+            return it
+        it.skipped_ver = ""
+        if sk and tag and sk != tag and ver_gt(tag, sk):
+            if isinstance(self.records.get("skipped"), dict):
+                self.records["skipped"].pop(rk, None)
+            try:
+                self.save_records(update_last_scan=False)
+            except Exception:
+                pass
         if need_choose:
             # 只在「确实有东西要装」时才要求选择：已是最新的程序不该被这个拦住
             names = "、".join(a["name"] for a in it.asset_options[:3])
@@ -3148,6 +3256,32 @@ class Engine:
                         f"文件一直被占用，已等待 {int(self.lock_wait_sec() // 60)} 分钟后中止："
                         f"{why}") from e
 
+    def _verify_installed(self, it: Item) -> str:
+        """安装后校验：通过返回空串，失败返回原因（调用方据此自动回滚）。
+
+        检查两项必然成立的事实：
+        1. 主程序锚点文件必须存在（it.subdir 场景在子目录里找）；
+        2. 更新前能以 json/regex/exe 实读出版本号时，更新后必须仍能读出
+           （空串说明版本文件被删坏/覆盖不全，属于残缺安装）。
+        不比较版本号大小：部分项目的发布 tag 与程序内版本号写法不同，
+        强求相等会把正常更新误判成失败。
+        """
+        if it.anchor:
+            anchor_path = (os.path.join(it.path, it.subdir, it.anchor) if it.subdir
+                           else os.path.join(it.path, it.anchor))
+            if not os.path.isfile(anchor_path):
+                return f"未找到主程序「{it.anchor}」"
+        spec_type = (it.version_spec or {}).get("type")
+        if spec_type and spec_type != "record" and it.local and not it.local_manual:
+            try:
+                got = read_local_version(it.path, it.version_spec, it.name, self.records,
+                                         record_key=self._record_key(it))
+            except Exception:
+                got = ""
+            if not str(got or "").strip():
+                return "版本文件无法读取（可能被覆盖不全）"
+        return ""
+
     def update_item(self, it: Item, on_progress=None) -> Item:
         limit = self.timeout_sec()
         deadline = time.time() + limit
@@ -3325,10 +3459,8 @@ class Engine:
                                  "（完整信息见 logs\\error.log）")
                     return it
 
-            try:
-                it.detail = self._install_with_retry(it, src_root, pr, deadline, wait_end)
-            except Exception as e:
-                # 绝对不能标 latest / 写 records，否则用户目录残了却再也不会提示更新
+            def rollback(prefix: str) -> Item:
+                """回滚到更新前备份，并返回失败态的 Item。"""
                 rolled = ""
                 if it.archived and os.path.isdir(it.archived):
                     # 占用可能还没释放，回滚也重试几次；不检查 cancel（回滚必须尽量完成）
@@ -3346,18 +3478,35 @@ class Engine:
                             time.sleep(1.0)
                 else:
                     rolled = "（未开启备份，无法自动回滚）"
+                # 绝对不能标 latest / 写 records，否则用户目录残了却再也不会提示更新
                 it.state, it.status = "failed", "error"
-                it.detail = f"更新失败：{short(str(e), 90)}{rolled}"
+                it.detail = f"{prefix}{rolled}"
                 return it
+
+            try:
+                it.detail = self._install_with_retry(it, src_root, pr, deadline, wait_end)
+            except Exception as e:
+                return rollback(f"更新失败：{short(str(e), 90)}")
+            # 安装后校验：替换过程“成功”不代表真装对了（杀毒/磁盘满/包本身残缺都可能
+            # 留下半截目录）。主程序锚点缺失或版本文件突然读不出来时，同样自动回滚。
+            verify_err = self._verify_installed(it)
+            if verify_err:
+                return rollback(f"安装后校验失败：{verify_err}")
             it.state, it.status = "done", "latest"
             it.local = it.remote or it.local
             it.local_manual = False
+            it.skipped_ver = ""
             if "　· 手动标记" in (it.detail or ""):
                 it.detail = it.detail.replace("　· 手动标记", "")
             # 更新成功后手动标记已过期，交给 records.versions 接管；
             # 不清的话下次启动扫描会用旧标记把新版本判成「待更新」。
             self.set_manual_version(it.name, "")
-            self.records["versions"][self._record_key(it)] = it.remote
+            rk = self._record_key(it)
+            self.records["versions"][rk] = it.remote
+            # 手动更新被跳过的版本后，跳过记录已无意义，一并清掉
+            sk = self.records.get("skipped")
+            if isinstance(sk, dict):
+                sk.pop(rk, None)
             self._stamp_update(it)
             # 成功立即原子写盘：只改内存的话，record 类型程序下次启动会把已装新版
             # 误判为「待更新」。写盘失败单独报告，不能静默丢失，也不能把已装好的文件
@@ -3678,7 +3827,7 @@ def find_program_dirs(root: str, exclude) -> list[str]:
 def excluded_hits(root: str, entries) -> tuple[list[str], list[str]]:
     """校验排除项：返回 (确实存在这个文件夹的项, 找不到对应文件夹的项)。
 
-    匹配语义是「只按指定位置」，所以这里只要对 `root\条目` 做一次 stat 即可，
+    匹配语义是「只按指定位置」，所以这里只要对 `root\\条目` 做一次 stat 即可，
     不再遍历整棵目录树（更快，也和扫描时的判定完全一致）。
     """
     hit, miss = [], []

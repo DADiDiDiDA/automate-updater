@@ -677,6 +677,7 @@ class MainWindow(QWidget):
         self.page_home.row_repo.connect(self.open_item_repo)
         self.page_home.row_mark.connect(self.mark_version)
         self.page_home.row_undo.connect(self.undo_update)
+        self.page_home.row_skip.connect(self.toggle_skip_version)
         self.page_home.row_preserve.connect(self.edit_preserve)
         self.page_home.row_asset.connect(self.edit_asset)
         self.page_home.row_strategy.connect(self.edit_strategy)
@@ -696,6 +697,7 @@ class MainWindow(QWidget):
         self.progs_list.row_repo.connect(self.open_item_repo)
         self.progs_list.row_mark.connect(self.mark_version)
         self.progs_list.row_undo.connect(self.undo_update)
+        self.progs_list.row_skip.connect(self.toggle_skip_version)
         self.progs_list.row_preserve.connect(self.edit_preserve)
         self.progs_list.row_asset.connect(self.edit_asset)
         self.progs_list.row_strategy.connect(self.edit_strategy)
@@ -1811,6 +1813,36 @@ class MainWindow(QWidget):
         else:
             self.toast.show_text(f"已清除「{it.name}」的版本标记，重新检查…")
         QTimer.singleShot(200, self.start_scan)
+
+    def toggle_skip_version(self, key: str) -> None:
+        """右键「跳过此版本 / 取消跳过此版本」：只跳过当前这一个远端版本。"""
+        it = next((i for i in self.items if i.key == key), None)
+        if not it:
+            return
+        if it.kind == "git":
+            self.toast.show_text("Git 仓库按提交更新，不支持跳过版本", ok=False)
+            return
+        if it.state == "running":
+            self.toast.show_text(f"{it.name} 正在更新，等结束后再操作", ok=False)
+            return
+        cur = self.engine.skipped_version(it)
+        if cur:
+            self.engine.unskip_version(it)
+            self.toast.show_text(f"已取消跳过「{it.name}」的 {cur}，恢复提示该版本")
+        else:
+            ver = self.engine.skip_version(it)
+            if not ver:
+                self.toast.show_text(f"「{it.name}」没有可跳过的远端版本", ok=False)
+                return
+            self.toast.show_text(f"已跳过「{it.name}」{ver}，发布新版本后会再次提示")
+        for view in (self.page_home, self.progs_list):
+            view.update_item(it)
+        self.page_home.refresh_stats()
+        # 快照同步刷新：当天不再联网时重启也能保持「已跳过 / 已恢复」的显示
+        try:
+            self.engine.save_snapshot(self.items)
+        except Exception:
+            pass
 
     def undo_update(self, key: str) -> None:
         """右键「撤销上次更新」：把最近一次备份还原回程序目录。"""

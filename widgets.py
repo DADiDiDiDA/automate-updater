@@ -915,6 +915,7 @@ class ProgramRow(QFrame):
     exclude_requested = Signal(str)
     mark_requested = Signal(str)
     undo_requested = Signal(str)
+    skip_requested = Signal(str)
     preserve_requested = Signal(str)
     asset_requested = Signal(str)
     strategy_requested = Signal(str)
@@ -1070,6 +1071,7 @@ class ProgramRow(QFrame):
             "latest": ("已最新", "success"),
             "error": ("失败", "danger"),
             "skip": ("跳过", "warning"),
+            "skipped": ("已跳过", "dim"),
             "unbound": ("未绑定", "dim"),
             "choose": ("待选择", "warning"),
             "unknown": ("待确认", "warning"),
@@ -1125,11 +1127,13 @@ class ProgramRow(QFrame):
                 # 本地能读出的值可以如实展示，读不出就留给徽章「待确认」表达
                 self.ver_lbl.setText(
                     f"<span style='color:{p.text_muted}'>{it.local}</span>" if it.local else "")
-            elif it.status == "update" and it.local and it.remote:
+            elif it.status in ("update", "skipped") and it.local and it.remote:
+                # 已跳过也显示「本地 → 被跳过的版本」，颜色压暗表示不会自动安装
+                rc = p.accent if it.status == "update" else p.text_dim
                 self.ver_lbl.setText(
                     f"<span style='color:{p.text_muted}'>{it.local}</span>"
                     f"<span style='color:{p.text_muted}'>&nbsp;→&nbsp;</span>"
-                    f"<span style='color:{p.accent};font-weight:600'>{it.remote}</span>")
+                    f"<span style='color:{rc};font-weight:600'>{it.remote}</span>")
             elif it.remote:
                 self.ver_lbl.setText(f"<span style='color:{p.text_dim}'>{it.remote}</span>")
             else:
@@ -1153,6 +1157,7 @@ class ProgramRow(QFrame):
         self.notes_text.setMaximumHeight(h)
 
         # 按钮状态
+        self.action_btn.setToolTip("")
         if it.status == "unbound":
             self.action_btn.setText("绑定仓库")
             self.action_btn.setEnabled(True)
@@ -1170,6 +1175,12 @@ class ProgramRow(QFrame):
                 self.action_btn.setText("跳过")
                 self.action_btn.setObjectName("ghost")
                 self.action_btn.setEnabled(False)
+            elif it.status == "skipped":
+                self.action_btn.setText("已跳过")
+                self.action_btn.setObjectName("ghost")
+                self.action_btn.setEnabled(False)
+                self.action_btn.setToolTip(
+                    f"已跳过版本 {it.skipped_ver or it.remote}；右键可取消跳过或仍立即更新")
             elif it.status == "choose":
                 # 多个安装包没选定：徽章是「待选择」，按钮却灰着「更新」，
                 # 用户点不动也不知道该右键。给一个可点的入口。
@@ -1221,8 +1232,17 @@ class ProgramRow(QFrame):
         m = ThemedMenu(self)
         busy = it.state == "running"
         act_update = m.addAction("立即更新")
-        act_update.setEnabled(not busy and it.status in ("update", "unknown", "error")
-                              and it.status != "unbound")
+        act_update.setEnabled(not busy and (it.status in ("update", "unknown", "error")
+                                            or it.status == "skipped"))
+        # 跳过此版本：只对 Release 程序且当前确实有新版本可装（或已跳过）时出现
+        act_skip = None
+        if it.kind != "git":
+            if it.status == "skipped":
+                act_skip = m.addAction(f"取消跳过此版本（{it.skipped_ver or it.remote}）")
+                act_skip.setEnabled(not busy)
+            elif it.status in ("update", "unknown", "choose") and it.remote:
+                act_skip = m.addAction(f"跳过此版本（{it.remote}）")
+                act_skip.setEnabled(not busy)
         act_undo = m.addAction("撤销上次更新")
         act_undo.setEnabled(not busy and it.kind != "git")   # git 仓库无备份，无法还原
         act_bind = None
@@ -1254,6 +1274,8 @@ class ProgramRow(QFrame):
             return
         if act is act_update:
             self.update_requested.emit(it.key)
+        elif act_skip is not None and act is act_skip:
+            self.skip_requested.emit(it.key)
         elif act is act_undo:
             self.undo_requested.emit(it.key)
         elif act_bind is not None and act is act_bind:
