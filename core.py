@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.55"
+APP_VERSION = "1.6.56"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -345,6 +345,8 @@ def default_config() -> dict:
             "interval_min": 60,              # 后台检查间隔（分钟），v1.6.10 重新启用
             "auto_mode": "off",              # off 只通知 | silent 静默更新 | notify 静默更新后提示
             "notify_methods": ["tray"],      # tray 系统通知 | dingtalk 钉钉 | window 弹出主界面
+            "daily_check_time": "",          # 每日固定时刻检查（HH:MM，空=不启用）
+            "last_daily_check": "",          # 上次每日定时检查的日期（当天只查一次）
         },
         "backup": {"enabled": True, "keep": 2},
         "dingtalk": {"enabled": False, "webhook": "", "secret": ""},
@@ -526,6 +528,11 @@ def _normalize(cfg: dict) -> dict:
         cfg["background"]["auto_mode"] = "off"
     if not isinstance(cfg["background"].get("notify_methods"), list):
         cfg["background"]["notify_methods"] = ["tray"]
+    # v1.6.56：每日固定时刻检查（HH:MM，空=关闭）+ 当天只查一次的日期闸门
+    cfg["background"]["daily_check_time"] = norm_hhmm(
+        cfg["background"].get("daily_check_time"))
+    ldc = cfg["background"].get("last_daily_check")
+    cfg["background"]["last_daily_check"] = str(ldc).strip() if isinstance(ldc, str) else ""
 
     # 界面设置：补齐字段 + 二级排序的旧值迁移
     base_ui = default_config()["ui"]
@@ -788,6 +795,18 @@ def _today() -> str:
     return time.strftime("%Y-%m-%d")
 
 
+def norm_hhmm(v) -> str:
+    """把「9:5」「09：05」等输入规范成 HH:MM；非法返回空串。"""
+    s = str(v or "").strip().replace("：", ":").replace("．", ":")
+    m = re.match(r"^(\d{1,2}):(\d{1,2})$", s)
+    if not m:
+        return ""
+    h, mi = int(m.group(1)), int(m.group(2))
+    if h > 23 or mi > 59:
+        return ""
+    return f"{h:02d}:{mi:02d}"
+
+
 def daily_state(cfg: dict) -> dict:
     """「每天一次」的准备阶段状态，跨天自动清空。
 
@@ -816,6 +835,88 @@ def daily_state(cfg: dict) -> dict:
 # 这样程序升级改了默认配置，也不会把用户改过的项目覆盖掉。
 USER_OWNED_MAPS = ("install_mode_map", "preserve_map", "manual_versions")
 _REMOVE_KEY = "__au_remove__"
+
+
+# ------------------------------------------------- 绑定配置导出 / 导入（v1.6.56）
+# 只带走「程序绑定关系」相关数据（programs / manual_versions /
+# install_mode_map / preserve_map），不带根目录、代理、镜像等本机环境项，
+# 便于把一台机器调好的绑定搬到另一台机器或做备份。
+BINDING_KEYS = ("programs", "manual_versions", "install_mode_map", "preserve_map")
+
+
+def export_bindings(cfg: dict) -> dict:
+    """抽取绑定配置为可移植字典（调用方负责写 JSON 文件）。"""
+    data: dict = {}
+    data["programs"] = [dict(p) for p in (cfg.get("programs") or [])
+                        if isinstance(p, dict)]
+    for key in USER_OWNED_MAPS:
+        data[key] = dict(cfg.get(key) or {})
+    return {
+        "app": "AutomateUpdater",
+        "schema": 1,
+        "version": APP_VERSION,
+        "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "data": data,
+    }
+
+
+def apply_bindings(cfg: dict, obj: dict) -> dict:
+    """把导出的绑定字典合并进 cfg（原地修改），返回各类条目数摘要。
+
+    合并语义：文件优先 —— programs 按 name(小写) 合并，已存在的条目用文件里
+    的非空字段覆盖；三个映射键按程序名(小写)直接并入。
+    """
+    if not isinstance(obj, dict):
+        raise ValueError("文件内容不是有效的 JSON 对象")
+    if obj.get("app") != "AutomateUpdater":
+        raise ValueError("这不是 AutomateUpdater 的绑定配置文件")
+    try:
+        schema = int(obj.get("schema") or 0)
+    except (TypeError, ValueError):
+        schema = 0
+    if schema != 1:
+        raise ValueError("绑定配置格式版本不受支持，请先升级程序")
+    data = obj.get("data")
+    if not isinstance(data, dict):
+        raise ValueError("文件缺少 data 数据段")
+
+    counts: dict = {}
+    progs = data.get("programs")
+    n_progs = 0
+    if isinstance(progs, list):
+        cur = {}
+        for p in cfg.get("programs") or []:
+            if isinstance(p, dict):
+                key = str(p.get("name") or "").lower()
+                if key:
+                    cur[key] = p
+        for p in progs:
+            if not isinstance(p, dict):
+                continue
+            key = str(p.get("name") or "").lower()
+            if not key:
+                continue
+            dst = cur.get(key)
+            if dst is None:
+                cur[key] = dict(p)
+            else:
+                dst.update({k: v for k, v in p.items() if v not in ("", None)})
+            n_progs += 1
+        cfg["programs"] = list(cur.values())
+    counts["programs"] = n_progs
+
+    for key in USER_OWNED_MAPS:
+        sub = data.get(key)
+        if isinstance(sub, dict):
+            cur_map = cfg.setdefault(key, {})
+            if not isinstance(cur_map, dict):
+                cur_map = {}
+                cfg[key] = cur_map
+            cur_map.update({str(k).lower(): v for k, v in sub.items()})
+            counts[key] = len(sub)
+        else:
+            counts[key] = 0
+    return counts
 
 
 def user_config_path() -> str:

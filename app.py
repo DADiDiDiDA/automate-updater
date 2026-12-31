@@ -17,9 +17,9 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QThread, 
 from PySide6.QtGui import (QColor, QFont, QGuiApplication, QIcon, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-                               QListWidgetItem, QPushButton, QStackedWidget, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+                               QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
 import core
 import autostart
@@ -750,6 +750,56 @@ class MainWindow(QWidget):
         page.proxy_changed.connect(self._on_proxy_changed)
         page.mirrors_changed.connect(self._on_mirrors_changed)
         page.changelog_requested.connect(self._view_changelog)
+        page.bindings_export_requested.connect(self._export_bindings)
+        page.bindings_import_requested.connect(self._import_bindings)
+
+    def _export_bindings(self) -> None:
+        """设置 → 程序绑定 → 导出：把绑定关系保存为 JSON 文件。"""
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出程序绑定配置",
+            os.path.join(os.path.expanduser("~"), "Desktop", "au_bindings.json"),
+            "绑定配置 (*.json)")
+        if not path:
+            return
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        obj = core.export_bindings(self.cfg)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False, indent=2)
+        except OSError as e:
+            QMessageBox.warning(self, "导出失败", f"无法写入文件：\n{e}")
+            return
+        n = len(obj["data"]["programs"])
+        self.toast.show_text(f"已导出 {n} 个程序绑定 → {path}")
+
+    def _import_bindings(self) -> None:
+        """设置 → 程序绑定 → 导入：从 JSON 文件合并绑定关系。"""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入程序绑定配置", "", "绑定配置 (*.json);;所有文件 (*)")
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            counts = core.apply_bindings(self.cfg, obj)
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            QMessageBox.warning(self, "导入失败", str(e) if str(e) else "文件无法解析")
+            return
+        core.save_config(self.cfg)
+        self._sync_item_modes()
+        parts = [f"{counts['programs']} 个程序绑定"]
+        if counts.get("manual_versions"):
+            parts.append(f"{counts['manual_versions']} 个手动版本")
+        if counts.get("install_mode_map"):
+            parts.append(f"{counts['install_mode_map']} 个安装策略")
+        if counts.get("preserve_map"):
+            parts.append(f"{counts['preserve_map']} 个保留名单")
+        if QMessageBox.question(
+                self, "导入完成",
+                "已合并：" + "、".join(parts) + "。\n\n"
+                "新绑定会在下次扫描时生效，是否立即重新扫描？") == QMessageBox.Yes:
+            self.start_scan()
 
     def _view_changelog(self) -> None:
         """设置 → 关于 → 版本日志：显示随程序打包的 update.md。"""
@@ -1097,6 +1147,9 @@ class MainWindow(QWidget):
     def _init_scheduler(self) -> None:
         self.sched_timer = QTimer(self)
         self.sched_timer.timeout.connect(self._on_schedule_tick)
+        # v1.6.56：每日固定时刻检查（低频 60s 轮询，到点才真正扫描）
+        self.daily_timer = QTimer(self)
+        self.daily_timer.timeout.connect(self._on_daily_tick)
         self._apply_schedule()
 
     def _apply_schedule(self) -> None:
@@ -1104,16 +1157,39 @@ class MainWindow(QWidget):
         if not hasattr(self, "sched_timer"):
             return
         self.sched_timer.stop()
-        if not bg.get("check_enabled", True):
+        if bg.get("check_enabled", True):
+            try:
+                minutes = max(5, min(1440, int(bg.get("interval_min") or 60)))
+            except (TypeError, ValueError):
+                minutes = 60
+            # v1.6.10：「每天一次」只约束准备流程（拉节点 + 全量测速）。
+            # 联网查版本由这个定时器按间隔反复执行；跨天时 daily_bootstrap 会
+            # 自己按天闸门补跑准备流程，所以常驻跨天也不需要额外处理。
+            self.sched_timer.start(minutes * 60_000)
+        # 每日固定时刻：只看时刻是否设置（独立于间隔开关，关掉间隔检查
+        # 也仍然保留每天一查）；时刻合法才开 60s 轮询，两个定时器互不影响
+        if not hasattr(self, "daily_timer"):
             return
-        try:
-            minutes = max(5, min(1440, int(bg.get("interval_min") or 60)))
-        except (TypeError, ValueError):
-            minutes = 60
-        # v1.6.10：「每天一次」只约束准备流程（拉节点 + 全量测速）。
-        # 联网查版本由这个定时器按间隔反复执行；跨天时 daily_bootstrap 会
-        # 自己按天闸门补跑准备流程，所以常驻跨天也不需要额外处理。
-        self.sched_timer.start(minutes * 60_000)
+        self.daily_timer.stop()
+        if core.norm_hhmm(bg.get("daily_check_time")):
+            self.daily_timer.start(60_000)
+
+    def _on_daily_tick(self) -> None:
+        bg = self.cfg.get("background") or {}
+        want = core.norm_hhmm(bg.get("daily_check_time"))
+        if not want:
+            return
+        now = time.strftime("%H:%M")
+        if now != want:
+            return
+        if (bg.get("last_daily_check") or "") == core._today():
+            return  # 当天已查过
+        if (self.scan_worker and self.scan_worker.isRunning()) or \
+                (self.update_worker and self.update_worker.isRunning()):
+            return  # 忙碌中推迟到下一分钟再试
+        bg["last_daily_check"] = core._today()
+        core.save_config(self.cfg)
+        self.start_scan(silent=True)
 
     def _on_schedule_tick(self) -> None:
         if (self.scan_worker and self.scan_worker.isRunning()) or \

@@ -1427,6 +1427,8 @@ class SettingsPage(QWidget):
     autostart_requested = Signal(bool)
     proxy_changed = Signal()
     changelog_requested = Signal()
+    bindings_export_requested = Signal()
+    bindings_import_requested = Signal()
 
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
@@ -1607,6 +1609,15 @@ class SettingsPage(QWidget):
         self._row(lay, "timer", "后台检查间隔",
                   "程序运行时每隔这么久查一次版本；测速与节点仍每天只做一次", self.interval_spin)
 
+        # v1.6.56：每日固定时刻检查（HH:MM，留空关闭）
+        self.daily_edit = QLineEdit(str(bg.get("daily_check_time") or ""), self)
+        self.daily_edit.setPlaceholderText("HH:MM，留空关闭")
+        self.daily_edit.setFixedWidth(150)
+        self.daily_edit.editingFinished.connect(self._save_daily_time)
+        self.daily_row = self._row(
+            lay, "clock", "每日固定时刻检查",
+            "到点自动查一次版本（当天只查一次）；与按间隔检查互不影响", self.daily_edit)
+
         self.auto_combo = ThemedCombo(
             [("off", "只通知，不自动更新"), ("notify", "静默更新，完成后提示"),
              ("silent", "完全静默更新（不打扰）")],
@@ -1614,6 +1625,29 @@ class SettingsPage(QWidget):
         self.auto_combo.changed.connect(self._save_background)
         self._row(lay, "download", "发现新版本时",
                   "静默更新会在后台直接替换文件，覆盖前先备份", self.auto_combo)
+
+        # v1.6.56：程序绑定配置导出 / 导入（仓库绑定、手动版本、安装策略、保留名单）
+        bind_row = QWidget()
+        flat(bind_row)
+        brl = QHBoxLayout(bind_row)
+        brl.setContentsMargins(0, 0, 0, 0)
+        brl.setSpacing(10)
+        btn_exp = QPushButton("导出绑定")
+        btn_exp.setObjectName("soft")
+        btn_exp.setCursor(Qt.PointingHandCursor)
+        btn_exp.setFixedHeight(30)
+        btn_exp.clicked.connect(self.bindings_export_requested.emit)
+        btn_imp = QPushButton("导入绑定")
+        btn_imp.setObjectName("soft")
+        btn_imp.setCursor(Qt.PointingHandCursor)
+        btn_imp.setFixedHeight(30)
+        btn_imp.clicked.connect(self.bindings_import_requested.emit)
+        brl.addWidget(btn_exp)
+        brl.addWidget(btn_imp)
+        brl.addStretch(1)
+        self._row(lay, "link", "程序绑定配置",
+                  "把程序仓库绑定 / 手动版本 / 安装策略 / 保留名单导出为 JSON，"
+                  "便于备份或迁移到其它机器", bind_row)
 
         # ---- 通知方式：一个可展开的设置项，里面放全部通知相关设置 ----
         body = QWidget()
@@ -1744,6 +1778,22 @@ class SettingsPage(QWidget):
         self.ding_test_lbl.setText("测试消息已发送，去群里看看" if ok
                                    else "发送失败：" + (info or "检查 Webhook 与加签密钥"))
 
+    def _save_daily_time(self) -> None:
+        """每日固定时刻输入完成：校验 HH:MM，非法恢复原值并提示。"""
+        raw = self.daily_edit.text().strip()
+        v = core.norm_hhmm(raw)
+        if raw and not v:
+            old = self.cfg.get("background", {}).get("daily_check_time", "") or ""
+            self.daily_edit.setText(old)
+            self.daily_row.set_desc("时刻格式不正确（应为 HH:MM），已恢复原值；留空关闭")
+            return
+        self.daily_edit.setText(v)
+        self.cfg.setdefault("background", {})["daily_check_time"] = v
+        self.daily_row.set_desc(
+            f"每天 {v} 自动查一次版本（当天只查一次）；与按间隔检查互不影响"
+            if v else "到点自动查一次版本（当天只查一次）；与按间隔检查互不影响")
+        self.config_changed.emit()   # 走 app._save_cfg：落盘 + 重设定时器
+
     def _save_background(self, *_):
         bg = self.cfg.setdefault("background", {})
         bg["close_to_tray"] = self.tray_toggle.isChecked()
@@ -1763,6 +1813,9 @@ class SettingsPage(QWidget):
         self.startup_toggle.blockSignals(True)
         self.startup_toggle.setChecked(autostart.is_enabled())
         self.startup_toggle.blockSignals(False)
+        if hasattr(self, "daily_edit"):
+            self.daily_edit.setText(
+                str(self.cfg.get("background", {}).get("daily_check_time") or ""))
 
     # ---------- 检查文件夹 ----------
     def _build_roots(self, lay: QVBoxLayout) -> None:
