@@ -2002,6 +2002,8 @@ class SettingsPage(QWidget):
         # 曾误读 proxy 子字典，导致界面显示默认值、退出 flush_edits 把用户自定义端口写回默认。
         self.ports_edit = QLineEdit(
             ", ".join(str(p) for p in (self.cfg.get("proxy_ports") or core.DEFAULT_PROXY_PORTS)))
+        # 光标停在开头：否则 QLineEdit 显示文本尾部，打开设置时第一个端口被遮住
+        self.ports_edit.setCursorPosition(0)
         self.ports_edit.setPlaceholderText("7890, 1080, 10809")
         self.ports_edit.setMinimumHeight(32)
         self.ports_edit.setMinimumWidth(300)
