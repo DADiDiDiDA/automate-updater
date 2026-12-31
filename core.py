@@ -1529,7 +1529,7 @@ def http_get_official(url: str, proxy: str | None = None, timeout: int = 25,
             last = e
             continue
     raise last
-    
+
 
 def cfg_proxy(cfg: dict) -> str | None:
     """从配置解析代理地址（与 Engine.resolve_proxy 同规则），供检测线程共用。"""
