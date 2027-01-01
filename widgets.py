@@ -909,6 +909,7 @@ class ProgramRow(QFrame):
     """程序列表中的一行，可展开更新日志。"""
 
     update_requested = Signal(str)
+    redownload_requested = Signal(str)
     open_requested = Signal(str)
     bind_requested = Signal(str)
     repo_requested = Signal(str)
@@ -1188,9 +1189,15 @@ class ProgramRow(QFrame):
                 self.action_btn.setObjectName("soft")
                 self.action_btn.setEnabled(it.scanned)
             elif it.status == "latest" or it.state == "done":
-                self.action_btn.setText("已最新")
-                self.action_btn.setObjectName("ghost")
-                self.action_btn.setEnabled(False)
+                # v1.6.61：已最新也允许手动重新下载最新版（清缓存重装，仍走备份/撤销）
+                can_redownload = (it.kind != "git" and bool(it.repo)
+                                  and it.state != "running")
+                self.action_btn.setText("重新下载" if can_redownload else "已最新")
+                self.action_btn.setObjectName("soft" if can_redownload else "ghost")
+                self.action_btn.setEnabled(can_redownload)
+                self.action_btn.setToolTip(
+                    "清掉本程序下载缓存，强制重新下载最新版并覆盖安装（会先备份）"
+                    if can_redownload else "")
             else:
                 self.action_btn.setText("更新")
                 self.action_btn.setObjectName("primary")
@@ -1201,7 +1208,11 @@ class ProgramRow(QFrame):
                 self.action_btn.clicked.disconnect()
             except Exception:
                 pass
-            self.action_btn.clicked.connect(lambda: self.update_requested.emit(self.item.key))
+            if it.status == "latest" or it.state == "done":
+                self.action_btn.clicked.connect(
+                    lambda: self.redownload_requested.emit(self.item.key))
+            else:
+                self.action_btn.clicked.connect(lambda: self.update_requested.emit(self.item.key))
         self.action_btn.style().unpolish(self.action_btn)
         self.action_btn.style().polish(self.action_btn)
         self.update()
@@ -1234,6 +1245,11 @@ class ProgramRow(QFrame):
         act_update = m.addAction("立即更新")
         act_update.setEnabled(not busy and (it.status in ("update", "unknown", "error")
                                             or it.status == "skipped"))
+        # v1.6.61：手动重新下载最新版（清缓存强制重装，已最新时也能用）
+        act_redownload = None
+        if it.kind != "git":
+            act_redownload = m.addAction("重新下载最新版")
+            act_redownload.setEnabled(not busy and bool(it.repo))
         # 跳过此版本：只对 Release 程序且当前确实有新版本可装（或已跳过）时出现
         act_skip = None
         if it.kind != "git":
@@ -1274,6 +1290,8 @@ class ProgramRow(QFrame):
             return
         if act is act_update:
             self.update_requested.emit(it.key)
+        elif act_redownload is not None and act is act_redownload:
+            self.redownload_requested.emit(it.key)
         elif act_skip is not None and act is act_skip:
             self.skip_requested.emit(it.key)
         elif act is act_undo:

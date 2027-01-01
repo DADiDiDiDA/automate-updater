@@ -6,11 +6,11 @@ from __future__ import annotations
 import os
 import re
 
-from PySide6.QtCore import QPoint, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (QDialog, QFileDialog,
                                QFrame, QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
-                               QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+                               QHBoxLayout, QLabel, QLayout, QLineEdit, QMessageBox,
                                QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
                                QStackedWidget, QVBoxLayout, QWidget)
 
@@ -148,6 +148,7 @@ class ItemListView(QWidget):
     """可筛选的程序列表。"""
 
     row_update = Signal(str)
+    row_redownload = Signal(str)
     row_open = Signal(str)
     row_bind = Signal(str)
     row_exclude = Signal(str)
@@ -251,6 +252,7 @@ class ItemListView(QWidget):
         for it in order:
             row = ProgramRow(it)
             row.update_requested.connect(self.row_update)
+            row.redownload_requested.connect(self.row_redownload)
             row.open_requested.connect(self.row_open)
             row.bind_requested.connect(self.row_bind)
             row.exclude_requested.connect(self.row_exclude)
@@ -431,6 +433,7 @@ class HomePage(QWidget):
     update_all = Signal()
     rollback_all = Signal()
     row_update = Signal(str)
+    row_redownload = Signal(str)
     row_open = Signal(str)
     row_bind = Signal(str)
     row_exclude = Signal(str)
@@ -522,6 +525,7 @@ class HomePage(QWidget):
         # ---------- 列表 ----------
         self.list = ItemListView()
         self.list.row_update.connect(self.row_update)
+        self.list.row_redownload.connect(self.row_redownload)
         self.list.row_open.connect(self.row_open)
         self.list.row_bind.connect(self.row_bind)
         self.list.row_exclude.connect(self.row_exclude)
@@ -1256,60 +1260,150 @@ class VersionDialog(ThemedDialog):
         return "" if self.cleared else self.edit.text().strip()
 
 
-class PreserveDialog(ThemedDialog):
-    """单个程序：更新时保留哪些文件夹（覆盖安装才不会冲掉存档/配置）。"""
+class ChipFlow(QLayout):
+    """流式 Chip 布局：一行放不下就换行，长目录名不会被裁掉。"""
 
-    COLS = 4
+    def __init__(self, parent=None, spacing: int = 7):
+        super().__init__(parent)
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setSpacing(spacing)
+        self._items: list = []
+
+    def __del__(self):
+        while self.count():
+            self.takeAt(0)
+
+    def addItem(self, item) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, i: int):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i: int):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientations(Qt.Horizontal)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def _lines(self, avail_w: int) -> list:
+        lines, cur, cur_w = [], [], 0
+        sp = self.spacing()
+        for item in self._items:
+            w = item.sizeHint().width()
+            add = w + (sp if cur else 0)
+            if cur and cur_w + add > avail_w:
+                lines.append(cur)
+                cur, cur_w = [item], w
+            else:
+                cur.append(item)
+                cur_w += add
+        if cur:
+            lines.append(cur)
+        return lines
+
+    def heightForWidth(self, w: int) -> int:
+        m = self.contentsMargins()
+        rows = len(self._lines(max(0, w - m.left() - m.right())))
+        return rows * 32 + max(0, rows - 1) * self.spacing() + m.top() + m.bottom()
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        m = self.contentsMargins()
+        eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        sp = self.spacing()
+        y = eff.y()
+        for line in self._lines(max(0, eff.width())):
+            h = max(it.sizeHint().height() for it in line)
+            x = eff.x()
+            for it in line:
+                w = it.sizeHint().width()
+                it.setGeometry(QRect(x, y, w, h))
+                x += w + sp
+            y += h + sp
+
+    def sizeHint(self) -> QSize:
+        w = self.geometry().width() or 460
+        return QSize(w, self.heightForWidth(w))
+
+    def clear(self) -> None:
+        while self.count():
+            it = self.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.deleteLater()
+
+
+class PreserveDialog(ThemedDialog):
+    """单个程序：按实际生效语义展示并编辑更新时保留的文件夹关键词。
+
+    v1.6.61：候选只列程序目录里真实存在的一级子文件夹，按「名字包含关键词」的
+    实际匹配规则点亮；已配置但未命中任何目录的关键词单独列在下方，不再混入目录
+    清单被默认勾选。点击目录会同步增删对应的保留关键词。
+    """
 
     def __init__(self, parent, name: str, path: str, current: list[str], custom: bool):
-        super().__init__(parent, "更新时保留的文件夹", 540)
+        super().__init__(parent, "更新时保留的文件夹", 580)
         self.chosen: list[str] | None = None      # None 表示跟随全局设置
         self._follow = False
+        self._custom = custom
+        self._keywords = core.preserve_keywords(current)
+        self._dirs = self._candidates(path)
+        self._dirty = False
 
         self.body.addWidget(_label(f"「{name}」", 13, "text", bold=True))
         self.body.addWidget(_label(
-            "勾选的名字会作为关键词：目标目录第一层里名字含该关键词的文件夹"
-            "原样保留（不删除、也不被新版覆盖），其余按安装方式处理。",
+            "按实际生效规则展示：目标目录第一层里，名字包含任一保留关键词的文件夹"
+            "原样保留（不删除、也不被新版覆盖）；点亮或取消会同步调整关键词。",
             11, "text_muted", wrap=True))
 
-        names = self._candidates(path, current)
         self.chips: dict[str, Chip] = {}
         box = QWidget()
         flat(box)
-        grid = QGridLayout(box)
-        grid.setContentsMargins(0, 0, 0, 0)
-        grid.setHorizontalSpacing(7)
-        grid.setVerticalSpacing(7)
-        for i, nm in enumerate(names):
+        self.dir_flow = ChipFlow(box, spacing=7)
+        for nm in self._dirs:
             c = Chip(nm)
-            c.set_active(any(nm.lower() == x.lower() for x in current))
-            c.clicked.connect(lambda _=False, cc=c: cc.set_active(not cc.is_active()))
+            c.clicked.connect(lambda _=False, n=nm: self._toggle_dir(n))
             self.chips[nm] = c
-            grid.addWidget(c, i // self.COLS, i % self.COLS, Qt.AlignLeft)
-        grid.setColumnStretch(self.COLS, 1)
+            self.dir_flow.addWidget(c)
 
-        if names:
+        self.scroll = None
+        if self._dirs:
             scroll = QScrollArea()
+            self.scroll = scroll
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QFrame.NoFrame)
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
             flat(scroll)
             flat(scroll.viewport())
             scroll.setWidget(box)
-            scroll.setFixedHeight(min(230, 39 * ((len(names) + self.COLS - 1) // self.COLS) + 6))
+            scroll.setFixedHeight(230)
             self.body.addWidget(scroll)
+            QTimer.singleShot(0, self._fit_scroll)
         else:
             self.body.addWidget(_label("这个程序目录里还没有子文件夹。", 11, "text_muted"))
+
+        # 配置里有、但当前目录中没有匹配文件夹的关键词：单独展示，避免伪装成目录
+        self.orphan_lbl = _label("", 11, "text_muted", wrap=True)
+        self.body.addWidget(self.orphan_lbl)
+        self.orphan_box = QWidget()
+        flat(self.orphan_box)
+        self.orphan_lay = ChipFlow(self.orphan_box, spacing=7)
+        self.body.addWidget(self.orphan_box)
 
         self.extra = QLineEdit("")
         self.extra.setPlaceholderText("还可以补充关键词，用逗号分隔（如 mods, plugins）")
         self.extra.setMinimumHeight(32)
         self.body.addWidget(self.extra)
 
-        self.hint = _label("" if custom else "当前沿用「设置 → 更新策略」里的全局保留列表。",
-                           11, "text_muted", wrap=True)
+        self.hint = _label("", 11, "text_muted", wrap=True)
         self.body.addWidget(self.hint)
-        self.hint.setVisible(not custom)     # 挂进布局后再显示，避免变成顶层小窗
+        self._sync()
 
         extra_btn = QPushButton("跟随全局")
         extra_btn.setObjectName("ghost")
@@ -1319,7 +1413,7 @@ class PreserveDialog(ThemedDialog):
 
     # ---------- 数据 ----------
     @staticmethod
-    def _candidates(path: str, current: list[str]) -> list[str]:
+    def _candidates(path: str) -> list[str]:
         found = []
         try:
             for nm in os.listdir(path):
@@ -1331,15 +1425,65 @@ class PreserveDialog(ThemedDialog):
                 found.append(nm)
         except Exception:
             pass
-        seen = {x.lower() for x in found}
-        for nm in current:                     # 配置里有、但目录里已经不在的也保留，方便取消勾选
-            if nm.lower() not in seen:
-                found.append(nm)
-                seen.add(nm.lower())
         return sorted(found, key=lambda s: (s.lower(), s))
 
+    def _hits(self, nm: str) -> list[str]:
+        low = nm.lower()
+        return [k for k in self._keywords if k in low]
+
+    def _sync(self) -> None:
+        for nm, c in self.chips.items():
+            hits = self._hits(nm)
+            c.set_active(bool(hits))
+            c.setToolTip(("保留中（命中关键词：%s）" % "、".join(hits)) if hits
+                         else "点击把「%s」加入保留关键词" % nm)
+
+        orphans = [k for k in self._keywords if not any(k in nm.lower() for nm in self._dirs)]
+        self.orphan_lay.clear()
+        self.orphan_lbl.setText(
+            "已配置关键词（当前目录没有匹配的文件夹，点击可移除）：" if orphans else "")
+        self.orphan_lbl.setVisible(bool(orphans))
+        self.orphan_box.setVisible(bool(orphans))
+        for k in orphans:
+            c = Chip(k)
+            c.set_active(True)
+            c.setToolTip("当前目录未命中；点击移除此关键词")
+            c.clicked.connect(lambda _=False, key=k: self._remove_keyword(key))
+            self.orphan_lay.addWidget(c)
+
+    def _fit_scroll(self) -> None:
+        if self.scroll is None:
+            return
+        w = self.scroll.viewport().width()
+        h = self.dir_flow.heightForWidth(w)
+        self.scroll.setFixedHeight(min(230, max(39, h + 6)))
+
+        if self._dirty:
+            self.hint.setText("已修改：保存后仅对当前程序生效，其余程序不受影响。")
+        elif self._custom:
+            self.hint.setText("当前使用本程序单独的保留列表；点「跟随全局」可恢复。")
+        else:
+            self.hint.setText("当前沿用「设置 → 更新策略」里的全局保留列表。")
+        self.hint.setVisible(True)
+
+    def _toggle_dir(self, nm: str) -> None:
+        hits = self._hits(nm)
+        if hits:
+            for k in hits:
+                self._keywords.remove(k)
+        elif nm.lower() not in [k.lower() for k in self._keywords]:
+            self._keywords.append(nm)
+        self._dirty = True
+        self._sync()
+
+    def _remove_keyword(self, key: str) -> None:
+        if key in self._keywords:
+            self._keywords.remove(key)
+            self._dirty = True
+            self._sync()
+
     def values(self) -> list[str]:
-        out = [nm for nm, c in self.chips.items() if c.is_active()]
+        out = list(self._keywords)
         for raw in self.extra.text().replace("，", ",").split(","):
             raw = raw.strip()
             if raw and all(raw.lower() != v.lower() for v in out):

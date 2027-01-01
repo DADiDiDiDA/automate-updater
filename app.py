@@ -698,6 +698,7 @@ class MainWindow(QWidget):
         self.page_home.cancel_requested.connect(self.cancel_tasks)
         self.page_home.update_all.connect(self.update_all)
         self.page_home.row_update.connect(self.update_one)
+        self.page_home.row_redownload.connect(self.redownload_one)
         self.page_home.row_open.connect(self.open_item_folder)
         self.page_home.row_bind.connect(self.bind_repo)
         self.page_home.row_exclude.connect(self.exclude_item)
@@ -720,6 +721,7 @@ class MainWindow(QWidget):
         pl.addSpacing(8)
         self.progs_list = ItemListView()
         self.progs_list.row_update.connect(self.update_one)
+        self.progs_list.row_redownload.connect(self.redownload_one)
         self.progs_list.row_open.connect(self.open_item_folder)
         self.progs_list.row_bind.connect(self.bind_repo)
         self.progs_list.row_exclude.connect(self.exclude_item)
@@ -1757,8 +1759,34 @@ class MainWindow(QWidget):
             self.edit_asset(key)
             return
         if it.status == "latest":
-            self.toast.show_text(f"{it.name} 已是最新版")
+            self.toast.show_text(f"{it.name} 已是最新版；右键或点「重新下载」可强制重装")
             return
+        self._start_update([it], from_user=True)
+
+    def redownload_one(self, key: str) -> None:
+        """手动重新下载最新版：清掉本程序缓存后强制重装（仍走备份与保留名单）。"""
+        it = next((i for i in self.items if i.key == key), None)
+        if it is None:
+            return
+        if it.kind == "git":
+            self.toast.show_text("Git 仓库按提交拉取更新，不涉及下载包覆盖", ok=False)
+            return
+        if it.state == "running":
+            self.toast.show_text(f"{it.name} 正在更新，请稍候", ok=False)
+            return
+        if it.status == "unbound" or not it.repo:
+            self.bind_repo(key)
+            return
+        if it.status == "choose":
+            self.edit_asset(key)
+            return
+        if not it.download_url:
+            self.toast.show_text(f"{it.name} 暂无可下载地址，请先重新检查更新", ok=False)
+            return
+        n = self.engine.clear_download_cache(it)
+        self.toast.show_text(
+            (f"已清掉 {it.name} 的 {n} 个缓存文件，重新下载最新版…" if n
+             else f"开始重新下载 {it.name} 最新版…"))
         self._start_update([it], from_user=True)
 
     def _start_update(self, targets, background: bool = False,

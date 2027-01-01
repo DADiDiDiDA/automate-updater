@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.60"
+APP_VERSION = "1.6.61"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -2831,6 +2831,26 @@ class Engine:
             save_config(self.cfg)
         except Exception:
             pass
+
+    @staticmethod
+    def clear_download_cache(it) -> int:
+        """清掉某程序的下载缓存（整包和所有 .part 断点），供手动强制重下使用。"""
+        cache_dir = os.path.join(config_dir(), "dlcache")
+        if not os.path.isdir(cache_dir):
+            return 0
+        prefix = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{it.name}_")
+        removed = 0
+        try:
+            for fn in os.listdir(cache_dir):
+                if not fn.startswith(prefix):
+                    continue
+                p = os.path.join(cache_dir, fn)
+                if os.path.isfile(p):
+                    os.remove(p)
+                    removed += 1
+        except Exception:
+            pass
+        return removed
 
     def install_mode_for(self, name: str) -> str:
         """某程序更新时实际使用的策略：单程序覆盖优先，否则用全局默认。"""

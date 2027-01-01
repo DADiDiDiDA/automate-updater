@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)，实测待办与边界见 [BACKLOG.md](BACKLOG.md)。
-> 代码事实核对基线：`core.py:45 APP_VERSION = "1.6.60"`。
+> 代码事实核对基线：`core.py:45 APP_VERSION = "1.6.61"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -187,9 +187,9 @@ python -m PyInstaller AutomateUpdater.spec --noconfirm --clean
 
 | 文件 | 层 | 职责 / 关键入口 |
 | --- | --- | --- |
-| `core.py` | 逻辑 | 常量与 `BUILTIN_PROGRAMS`、`default_config()` / `_normalize()`、镜像与节点管理、`Item` dataclass、`Engine`（扫描/更新/回滚/通知）、`download()`、解压与覆盖工具 |
-| `app.py` | 应用 | `ScanWorker` / `UpdateWorker` / `UndoWorker` / `MirrorWorker` / `NodesSyncWorker`；`MainWindow`、`AssetDialog`、`BindDialog`、单实例、`main()`、`_excepthook` |
-| `pages.py` | 页面 | `HomePage`、`ItemListView`（列表行直接持有 `rows`）、`SettingsPage`、`StrategyPage`（更新策略页：全局策略 + 检查调度 + 按程序统计/入口）、各 `ThemedDialog`（`MirrorDialog` / `NodesDialog` / `PreserveDialog` / `StrategyDialog` / `VersionDialog` / `ExcludeDialog`）、`_date_ord` / `_time_ord` 排序辅助 |
+| `core.py` | 逻辑 | 常量与 `BUILTIN_PROGRAMS`、`default_config()` / `_normalize()`、镜像与节点管理、`Item` dataclass、`Engine`（扫描/更新/回滚/通知，`clear_download_cache()` 按程序名前缀清理整包与 `.part`）、`download()`、解压与覆盖工具 |
+| `app.py` | 应用 | `ScanWorker` / `UpdateWorker` / `UndoWorker` / `MirrorWorker` / `NodesSyncWorker`；`MainWindow`（含 `redownload_one()`：清本程序下载缓存后强制重装最新版）、`AssetDialog`、`BindDialog`、单实例、`main()`、`_excepthook` |
+| `pages.py` | 页面 | `HomePage`、`ItemListView`（列表行直接持有 `rows`，含 `row_redownload` 冒泡）、`SettingsPage`、`StrategyPage`（更新策略页：全局策略 + 检查调度 + 按程序统计/入口）、`ChipFlow`（自适应流式胶囊布局）、各 `ThemedDialog`（`MirrorDialog` / `NodesDialog` / `PreserveDialog`（按实际关键词匹配语义展示单程序保留目录）/ `StrategyDialog` / `VersionDialog` / `ExcludeDialog`）、`_date_ord` / `_time_ord` 排序辅助 |
 | `widgets.py` | 控件 | 与姊妹项目同源的通用控件（`NumberStepper`、`WrapLabel`、`ThemedCombo`、`Card`、`Badge`…） |
 | `theme.py` / `backdrop.py` | 主题 | 3 套皮肤 × 明暗；`tint()` / `flat()` / `scoped()`；玻璃背景实时取景 |
 | `tray.py` | 托盘 | 图标（蓝紫渐变 + 白箭头 + 红点角标）、右键菜单、悬停提示 |
