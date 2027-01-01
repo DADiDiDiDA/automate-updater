@@ -2438,7 +2438,7 @@ class SettingsPage(QWidget):
         self._row(lay, "folder", "日志与诊断", diag.log_dir(), self._diag_buttons())
         self._row(lay, "check", "便携模式", "配置与备份都在 exe 同目录，整个文件夹可随意移动")
         self._row(lay, "apps", "快捷键",
-                  "Ctrl+1/2/3 切换页面　F5 重新检查　右键程序行可绑定仓库 / 排除文件夹")
+                  "Ctrl+1/2/3/4 切换页面　F5 重新检查　右键程序行可绑定仓库 / 排除文件夹")
 
     def _small_btn(self, text: str, slot) -> QPushButton:
         b = QPushButton(text)

@@ -139,6 +139,52 @@ def smoke_diag_collect():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def smoke_crash_rotate():
+    import core
+    tmp = tempfile.mkdtemp(prefix="au_crash_")
+    try:
+        p = os.path.join(tmp, "crash.log")
+        # 小文件不轮转
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("small")
+        if core.rotate_crash_log(p, max_bytes=16):
+            raise AssertionError("未达阈值不应轮转")
+        if os.path.exists(p + ".1"):
+            raise AssertionError("未轮转不应产生 .1")
+        # 超阈值轮转：旧 .1 后移为 .2，新的成为 .1
+        with open(p + ".1", "w", encoding="utf-8") as f:
+            f.write("old1")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("x" * 64)
+        if not core.rotate_crash_log(p, max_bytes=16, keep=3):
+            raise AssertionError("超阈值应轮转")
+        if os.path.exists(p):
+            raise AssertionError("轮转后原文件应移走")
+        if open(p + ".1", encoding="utf-8").read() != "x" * 64:
+            raise AssertionError("原文件应成为 .1")
+        if open(p + ".2", encoding="utf-8").read() != "old1":
+            raise AssertionError("旧 .1 应后移为 .2")
+        # 满档轮转：.1→.2、.2→.3、最旧 .3 丢弃，原文件成为 .1
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("z" * 64)
+        for i, tag in ((1, "a" * 64), (2, "b" * 64), (3, "c" * 64)):
+            with open(f"{p}.{i}", "w", encoding="utf-8") as f:
+                f.write(tag)
+        if not core.rotate_crash_log(p, max_bytes=16, keep=3):
+            raise AssertionError("满档时也应轮转")
+        if open(p + ".1", encoding="utf-8").read() != "z" * 64:
+            raise AssertionError("原文件应成为 .1")
+        if open(p + ".2", encoding="utf-8").read() != "a" * 64:
+            raise AssertionError("旧 .1 应后移为 .2")
+        if open(p + ".3", encoding="utf-8").read() != "b" * 64:
+            raise AssertionError("旧 .2 应后移为 .3，且最旧的 .3 被丢弃")
+        # 文件不存在不报错、不轮转
+        if core.rotate_crash_log(os.path.join(tmp, "none.log"), max_bytes=1):
+            raise AssertionError("不存在的文件不应轮转")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     args = set(sys.argv[1:])
     print("== 自动化更新器 一键回归冒烟 ==")
@@ -152,6 +198,7 @@ def main() -> int:
     check("默认配置", smoke_default_config)
     check("诊断脱敏", smoke_diag_redact)
     check("诊断包导出", smoke_diag_collect)
+    check("crash.log 大小轮转", smoke_crash_rotate)
     if ERRORS:
         print("\n结果：%d 项失败" % len(ERRORS))
         return 1

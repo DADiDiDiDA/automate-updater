@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.62"
+APP_VERSION = "1.6.63"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -294,6 +294,44 @@ def cleanup_dlcache(keep_days: int = 7, max_bytes: int = 2 * 1024 ** 3) -> int:
         except OSError:
             continue
     return freed
+
+
+CRASH_LOG_MAX_BYTES = 512 * 1024   # crash.log 体积上限；超过即按 .1–.3 轮转
+CRASH_LOG_KEEP = 3
+
+
+def rotate_crash_log(path: str, max_bytes: int = CRASH_LOG_MAX_BYTES,
+                     keep: int = CRASH_LOG_KEEP) -> bool:
+    """crash.log 超过 max_bytes 时轮转为 .1–.N（旧档依次后移，超出 keep 的丢弃）。
+
+    行数截断（600 行）防的是高频短异常，但单条堆栈很长或异常各位置轮换时
+    体积仍可能持续增长；大小轮转与 cleanup_runtime() 的按天清理配合：
+    轮转只搬同目录文件（os.replace 同盘原子），任何一步失败都不抛异常。
+    返回是否发生了轮转。
+    """
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) < max_bytes:
+            return False
+    except OSError:
+        return False
+    try:
+        for i in range(int(keep), 0, -1):
+            src = f"{path}.{i - 1}" if i > 1 else path
+            dst = f"{path}.{i}"
+            if i == int(keep):
+                try:
+                    if os.path.exists(dst):
+                        os.remove(dst)
+                except OSError:
+                    pass
+            if os.path.exists(src):
+                try:
+                    os.replace(src, dst)
+                except OSError:
+                    pass
+        return True
+    except Exception:
+        return False
 
 
 _RUNTIME_KEEP_DAYS = 7      # 运行期日志/残留文件统一保留 7 天

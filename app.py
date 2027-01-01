@@ -2486,6 +2486,8 @@ def _excepthook(exc_type, exc, tb):
         return
     try:
         log_path = os.path.join(core.config_dir(), "crash.log")
+        # v1.6.63：写前按体积轮转（512KB → .1–.3），与下方 600 行截断互补
+        core.rotate_crash_log(log_path)
         with open(log_path, "a", encoding="utf-8") as f:
             if _EXC_LOG["repeat"]:
                 f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n"
@@ -2515,6 +2517,7 @@ if __name__ == "__main__":
         import traceback
         try:
             log_path = os.path.join(core.config_dir(), "crash.log")
+            core.rotate_crash_log(log_path)
             with open(log_path, "a", encoding="utf-8") as f:
                 f.write(traceback.format_exc())
         except Exception:
