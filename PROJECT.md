@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)，实测待办与边界见 [BACKLOG.md](BACKLOG.md)。
-> 代码事实核对基线：`core.py:45 APP_VERSION = "1.6.61"`。
+> 代码事实核对基线：`core.py:45 APP_VERSION = "1.6.62"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -94,12 +94,13 @@ app.py ──> pages.py ──> widgets.py ──> theme.py / backdrop.py
 | 只复制了 `AutomateUpdater.exe`，双击报缺少 DLL / 起不来 | onedir 依赖同级 `_internal\`（DLL、`assets\`、`update.md` 都在其中） | 部署/迁移时 `AutomateUpdater.exe` 与 `_internal\` 一起复制（v1.6.50 起）；`app.py:2032 resource_path()` 走 `sys._MEIPASS`（onedir 下即 `_internal\`） |
 | 更新后某些程序一直误报旧版本 | launcher/app 分离结构，探测指向根 launcher 旧版本 | `version_spec.subdir` 指向 `app` 子目录（v1.6.49 B1） |
 | 界面正常但后台没做事 | Qt 槽异常被吞 | `_excepthook` 写 `crash.log`，提交前检查是否新增异常 |
+| `save_records()` 偶发 `WinError 17 系统无法将文件移到不同的磁盘驱动器` | `config_dir()` 每次调用重新探测且探测文件同名，并发时互删探测文件导致误判不可写、在 exe 目录与 `%APPDATA%` 间来回切换；同一函数两次取 `records_path` 落在不同盘 | `config_dir()` 按进程缓存 + 唯一探测名；写盘前路径解析一次，临时文件与目标同目录（v1.6.62 修复） |
 | 排除项写了却没生效 | 写成路径或带尾斜杠；v1.6.20 起只按填写的小写相对路径匹配 | 用 `Excludes(root, entries)` 与 `excluded_hits()` 校验，勿手写字符串前缀 |
 | 长稳 T7 无法判定 | 本机每日重启，24h 连续观察被中断 | 记为「环境限制、不写通过」，见 BACKLOG.md |
 
 ## 6. 配置与状态文件
 
-便携目录 `config_dir()`（`core.py:179`）：exe 同目录可写就用旁边，否则 `%APPDATA%\AutomateUpdater`。
+便携目录 `config_dir()`（`core.py`）：exe 同目录可写就用旁边，否则 `%APPDATA%\AutomateUpdater`。v1.6.62 起结果按进程缓存（键为 exe 所在目录），探测文件名带 pid + 线程号；`save_records()` / `_load_records()` 路径解析一次存局部变量，保证 `os.replace` 的临时文件与目标同目录同盘。
 
 | 文件 | 写方 / 读方 | 损坏或回落行为 |
 | --- | --- | --- |

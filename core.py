@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.61"
+APP_VERSION = "1.6.62"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -194,21 +194,54 @@ _REPO_NOISE = re.compile(r"(MaaFramework|MaaAssistantArknights/MaaFramework|shie
 
 # ==================================================================== 配置
 
+_CFG_DIR_LOCK = threading.RLock()
+_CFG_DIR_CACHE: dict = {}
+
+
+def _probe_writable(path: str) -> bool:
+    """试写一个探测文件判断目录可写。
+
+    探测文件名带 pid + 线程号：config_dir 会被 UI 线程和多个扫描线程同时调用，
+    共用 `.write_test` 时后一个线程可能正好删掉前一个刚写的文件，`os.remove`
+    抛 FileNotFoundError 被当成「不可写」而退回下一个候选目录。
+    """
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, ".write_test.%d.%d" % (os.getpid(), threading.get_ident()))
+        with open(probe, "w") as f:
+            f.write("1")
+        try:
+            os.remove(probe)
+        except OSError:
+            pass
+        return True
+    except Exception:
+        return False
+
+
 def config_dir() -> str:
-    """配置/缓存目录：程序所在目录可写就用旁边，否则用 %APPDATA%。"""
+    """配置/缓存目录：程序所在目录可写就用旁边，否则用 %APPDATA%。
+
+    结果按进程缓存（键为程序所在目录）：records.json / config.json 的原子写依赖
+    「临时文件与目标同目录同磁盘」的 os.replace，路径一旦在中途从 exe 目录切到
+    %APPDATA%（或反过来）就直接抛 WinError 17「系统无法将文件移到不同的磁盘驱动器」，
+    并可能把配置拆到两个盘各写一份（crash.log 里曾记录 5 次）。缓存后一个进程生命周期
+    内路径固定；缓存目录若被手删，写入处的 os.makedirs(exist_ok=True) 会重建。
+    """
     base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
     # 打包时 sys.executable 是 exe 本身，取它所在目录（onedir 下即 exe 目录，不是 _internal）
-    for cand in (base, os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "AutomateUpdater")):
-        try:
-            os.makedirs(cand, exist_ok=True)
-            probe = os.path.join(cand, ".write_test")
-            with open(probe, "w") as f:
-                f.write("1")
-            os.remove(probe)
-            return cand
-        except Exception:
-            continue
-    return os.path.expanduser("~")
+    with _CFG_DIR_LOCK:
+        cached = _CFG_DIR_CACHE.get(base)
+        if cached:
+            return cached
+        appdata = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "AutomateUpdater")
+        for cand in (base, appdata):
+            if _probe_writable(cand):
+                _CFG_DIR_CACHE[base] = cand
+                return cand
+        fallback = os.path.expanduser("~")
+        _CFG_DIR_CACHE[base] = fallback
+        return fallback
 
 
 def config_path() -> str:
@@ -2433,16 +2466,17 @@ class Engine:
 
     def _load_records(self) -> dict:
         out = {"versions": {}, "update_times": {}, "last_scan": "", "skipped": {}}
+        path = self.records_path
         try:
-            with open(self.records_path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
                 out.update(data)
         except Exception:
             # 解析失败可能是上次非原子写留下半截文件；保留副本便于排查，不再静默当空
             try:
-                if os.path.exists(self.records_path):
-                    shutil.copyfile(self.records_path, self.records_path + ".corrupt")
+                if os.path.exists(path):
+                    shutil.copyfile(path, path + ".corrupt")
             except Exception:
                 pass
         # 旧文件可能缺键，后面都是直接 self.records["versions"][name] 索引
@@ -2455,16 +2489,27 @@ class Engine:
     def save_records(self, update_last_scan: bool = True) -> None:
         # 原子写：先写临时文件再替换，避免崩溃/磁盘满留下空文件或混合 JSON。
         # 更新线程写版本、界面线程写快照，固定 .tmp 名会互相截断 → 加锁 + pid 命名。
+        # 目标路径只解析一次并贯穿到 os.replace：临时文件与目标必须同目录同磁盘，
+        # 否则 replace 抛 WinError 17（跨盘移动）。
         with _RECORDS_LOCK:
+            target = self.records_path
             if update_last_scan:
                 self.records["last_scan"] = time.strftime("%Y-%m-%d %H:%M:%S")
-            os.makedirs(config_dir(), exist_ok=True)
-            tmp = "%s.%d.tmp" % (self.records_path, os.getpid())
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.records, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.records_path)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            tmp = "%s.%d.tmp" % (target, os.getpid())
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(self.records, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, target)
+            except Exception:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except OSError:
+                    pass
+                raise
 
     # ---------- 每日流程 ----------
     def daily_pending(self) -> bool:
