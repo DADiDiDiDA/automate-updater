@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.63"
+APP_VERSION = "1.6.64"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -2285,6 +2285,7 @@ class Item:
     asset_pick: str = ""            # 用户从弹窗里选中的文件名（优先级高于自动规则）
     asset_options: list = field(default_factory=list)   # 多候选时给弹窗用的清单
     download_url: str = ""
+    checksum_url: str = ""         # release 配套校验文件（*.md5 / checksums.txt），下载后核实
     anchor: str = ""
     subdir: str = ""             # 版本文件/锚点所在子目录（如 launcher/app 分离程序的 "app"）；探测、更新都在该子目录内进行
     preserve: list = field(default_factory=list)
@@ -3295,6 +3296,12 @@ class Engine:
             it.asset_size = asset_size(asset)
             it.asset_digest = str(asset.get("digest") or "").strip() or ""
             it.download_url = str(asset.get("browser_download_url") or "")
+            # v1.6.64：记下 release 里配套的校验文件，下载完成后自动核实 md5/sha256
+            it.checksum_url = ""
+            for a in assets:
+                if isinstance(a, dict) and _CHECKSUM_FILE_RE.search(asset_name(a)):
+                    it.checksum_url = str(a.get("browser_download_url") or "")
+                    break
         # 版本判定的唯一权威是「实读」：标记与记录都只是声明，声明与事实不符就让位。
         # 仅对有独立事实源的探测（json/regex/exe 读文件）适用；record 型的「实读」
         # 就是 records 自身（循环来源），沿用旧的「记录比标记新才判过期」规则——
@@ -3771,6 +3778,22 @@ class Engine:
                 it.state, it.status = "failed", "error"
                 it.detail = f"更新超时（超过 {mins} 分钟），已中止"
                 return it
+
+            # v1.6.64：下载完成自动核实 release 配套的 md5 / sha256 校验文件。
+            # GitHub digest（sha256）已在 download() 内校验过；这里覆盖只发
+            # *.md5 / checksums.txt 的项目。哈希不一致按失败处理并清掉缓存包，
+            # 避免把坏包解压覆盖到程序目录。
+            cok, cmsg = verify_checksum_file(it.checksum_url, archive, self.proxy)
+            if not cok:
+                try:
+                    os.remove(archive)
+                except OSError:
+                    pass
+                it.state, it.status = "failed", "error"
+                it.detail = "下载内容校验失败：%s" % cmsg
+                return it
+            if cmsg:
+                pr(0.65, cmsg)
 
             pr(0.65, "解压中")
             ex = os.path.join(tmp, "extract")
@@ -4426,6 +4449,15 @@ _SKIP_ASSET_RE = re.compile(r"(source|sha256|checksum|symbol)", re.I)
 _WIN_ASSET_RE = re.compile(r"(win|x64|x86_64|windows)", re.I)
 _ARM_RE = re.compile(r"(arm64|aarch64)", re.I)
 _X64_RE = re.compile(r"(x64|x86_64|amd64|win64)", re.I)
+# v1.6.64：多 release 资产判断——补丁/增量包降权（不排除，正则筛不到时仍可作为候选）
+_PATCH_ASSET_RE = re.compile(r"(patch|delta|incremental|hotfix|diff|upgrade|update)", re.I)
+# 全量包关键词：full / complete / bundle / setup / installer / portable 优先
+_FULL_ASSET_RE = re.compile(r"(full|complete|bundle|setup|installer|portable)", re.I)
+# 配套校验文件（下载完成后自动核实 md5/sha1/sha256/sha512）
+_CHECKSUM_FILE_RE = re.compile(r"(checksums?|md5|sha1|sha256|sha512|sha256sums?)([-_.]?sums?)?\.(txt|json)$", re.I)
+_HASH_LINE_RE = re.compile(
+    r"^([0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{128})"
+    r"[\s*]+\*?(.+?)\s*$")
 
 
 def _host_is_x64() -> bool:
@@ -4478,7 +4510,76 @@ def asset_candidates(assets) -> list:
         named64 = [a for a in pool if _X64_RE.search(asset_name(a))]
         if named64:
             pool = named64
-    return sorted(pool, key=lambda a: -asset_size(a))
+    # v1.6.64：补丁/增量包沉底，全量包（full / setup / portable 等）优先，
+    # 其余仍按体积降序——多 release 资产时不再被超大 patch / slim 包抢走。
+    def _rank(a):
+        n = asset_name(a)
+        patch = 1 if _PATCH_ASSET_RE.search(n) else 0
+        full = 1 if _FULL_ASSET_RE.search(n) else 0
+        return (patch, -full, -asset_size(a))
+    return sorted(pool, key=_rank)
+
+
+def file_hash(path: str, algo: str) -> str:
+    """分块计算文件哈希（md5 / sha1 / sha256 / sha512）。"""
+    h = hashlib.new(algo)
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_checksum_file(url: str, archive: str, proxy: str | None = None) -> tuple:
+    """下载 release 配套的校验文件（*.md5 / *.sha256 / checksums.txt 等）并核实。
+
+    返回 ``(ok, msg)``：
+    * 没有校验文件 → ``(True, "")``，维持原有大小/sha256(digest) 校验口径；
+    * 校验文件取不到（网络抖动） → ``(True, "校验文件获取失败，已跳过")``；
+    * 哈希不匹配 → ``(False, 原因)``，调用方按失败处理并删除缓存包。
+    支持标准 ``<hash>  <文件名>`` / ``<hash> *<文件名>`` 逐行格式与单行裸哈希。
+    """
+    if not url:
+        return True, ""
+    try:
+        with http_get(url, proxy=proxy, timeout=20) as r:
+            text = r.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
+    except Exception:
+        return True, "校验文件获取失败，已跳过核实"
+    want = os.path.basename(archive).lower()
+    algo, expect, hit = "", "", ""
+    bare = []                       # 裸哈希行（无文件名）：整份校验文件只有一条时视为匹配
+    for ln in text.splitlines():
+        s = ln.strip()
+        m = _HASH_LINE_RE.match(s)
+        if m:
+            h, fname = m.group(1).lower(), m.group(2).strip().strip("*").replace("\\", "/")
+        elif re.fullmatch(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|[0-9a-fA-F]{128}",
+                          s.replace("*", "")):
+            h, fname = s.replace("*", "").lower(), ""
+        else:
+            continue
+        base = os.path.basename(fname).lower() if fname else ""
+        if not fname:
+            bare.append(h)
+            continue
+        algo_len = len(h)
+        cur = {32: "md5", 40: "sha1", 64: "sha256", 128: "sha512"}.get(algo_len, "")
+        if base == want or fname.lower() == want:
+            algo, expect, hit = cur, h, base
+            break
+    if not algo and len(bare) == 1:
+        algo = {32: "md5", 40: "sha1", 64: "sha256", 128: "sha512"}.get(len(bare[0]), "")
+        expect, hit = bare[0], want
+    if not algo:
+        return True, "校验文件里没有该文件的哈希，已跳过核实"
+    try:
+        got = file_hash(archive, algo)
+    except Exception as e:
+        return False, "计算 %s 失败：%s" % (algo.upper(), e)
+    if got.lower() != expect:
+        return False, ("%s 校验不一致：本地 %s… 与官方 %s… 不符（包可能损坏或被替换）"
+                       % (algo.upper(), got[:12], expect[:12]))
+    return True, "已核实 %s：%s…" % (algo.upper(), got[:12])
 
 
 def _picked_pattern(name: str) -> str:
