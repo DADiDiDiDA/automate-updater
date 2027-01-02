@@ -2,7 +2,7 @@
 
 > 面向接手本项目的 AI / 新维护者。目标：5 分钟内建立系统模型、知道哪些约束不能破、改完怎么验证。
 > 用户视角见 [README.md](README.md)，版本变更见 [update.md](update.md)，实测待办与边界见 [BACKLOG.md](BACKLOG.md)。
-> 代码事实核对基线：`core.py:45 APP_VERSION = "1.6.64"`。
+> 代码事实核对基线：`core.py:45 APP_VERSION = "1.6.65"`。
 > 正文 §1–§9 为当前事实（权威）；文末「附录」保留原《PROJECT.md》全文与逐版本补记，
 > 章节编号沿用原版。附录与正文冲突时以正文与代码为准。
 
@@ -57,7 +57,8 @@ app.py ──> pages.py ──> widgets.py ──> theme.py / backdrop.py
 | `widgets.py` | 控件 | 与 daily-checker 同源的通用控件（`NumberStepper`、`WrapLabel`、`ThemedCombo`、`Card`、`Badge`、`ModeChip`、`StatTile`、`ElideLabel`、`ThemedMenu`、`ThemedDialog`） |
 | `theme.py` / `backdrop.py` | 主题 | 3 套皮肤 × 明暗；`tint()` / `flat()` / `scoped()`；玻璃背景实时取景 |
 | `tray.py` | 托盘 | 蓝紫渐变 + 白箭头 + 红点角标、右键菜单、悬停提示 |
-| `autostart.py` | 系统 | `HKCU\...\Run` 值名 `AutomateUpdater`；`repair()` 便携自愈 |
+| `autostart.py` | 系统 | v1.6.65 起管理员计划任务 `AutomateUpdater` 为主（`schtasks /Create /XML`，LogonTrigger + InteractiveToken + HighestAvailable）；旧 `HKCU\...\Run` 值名 `AutomateUpdater` 兼容读取/回退/迁移；`repair()` 便携自愈 + 任务路径过时重建 |
+| `diag.py` | 系统 | 诊断包与脱敏；v1.6.65 起 `is_admin()` / `elevation_command()` / `relaunch_as_admin()` 提权助手与 `install_thread_hooks()`（线程/unraisable 异常写 crash.log） |
 | `AutomateUpdater.spec` | 构建 | PyInstaller onedir（v1.6.50 起）：`EXE(exclude_binaries=True)` + `COLLECT(contents_directory="_internal")`，`assets/` 与 `update.md` 打进 `_internal\`，`console=False`、不启用 UPX |
 | `assets/` · `tools/` | 资源 / 开发脚本 | 图标；诊断用脚本（多数被 `.gitignore` 排除） |
 
@@ -194,7 +195,7 @@ python -m PyInstaller AutomateUpdater.spec --noconfirm --clean
 | `widgets.py` | 控件 | 与姊妹项目同源的通用控件（`NumberStepper`、`WrapLabel`、`ThemedCombo`、`Card`、`Badge`…） |
 | `theme.py` / `backdrop.py` | 主题 | 3 套皮肤 × 明暗；`tint()` / `flat()` / `scoped()`；玻璃背景实时取景 |
 | `tray.py` | 托盘 | 图标（蓝紫渐变 + 白箭头 + 红点角标）、右键菜单、悬停提示 |
-| `autostart.py` | 系统 | 开机自启注册表，值名 `AutomateUpdater`；`repair()` 便携自愈（启动时把 Run 键里指向旧位置的路径改写为当前路径） |
+| `autostart.py` | 系统 | 开机自启：v1.6.65 起为管理员计划任务 `AutomateUpdater`（旧 Run 键值名 `AutomateUpdater` 兼容），`repair()` 便携自愈与迁移 |
 | `AutomateUpdater.spec` | 构建 | PyInstaller onefile，`assets/` 打进包，`console=False` |
 | `assets/` · `tools/` | 资源 / 开发脚本 | 图标；诊断用脚本（多数被 `.gitignore` 排除） |
 

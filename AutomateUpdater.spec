@@ -38,6 +38,9 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    # v1.6.65：程序必须管理员运行——exe 清单要求提权（启动即弹 UAC），
+    # 覆盖/清理受保护目录、结束占用进程等操作全部以管理员身份执行
+    uac_admin=True,
     icon=['assets/icon.ico'],
     contents_directory='_internal',
 )

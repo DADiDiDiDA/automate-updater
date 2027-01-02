@@ -10,7 +10,9 @@ import math
 import os
 import re
 import sys
+import threading
 import time
+import traceback
 import winreg
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QThread, QTimer, Signal
@@ -23,6 +25,7 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, Q
 
 import core
 import autostart
+import diag
 from backdrop import BACKDROP
 from pages import (ChangelogDialog, HomePage, ItemListView, MirrorDialog, NodesDialog,
                    PreserveDialog, SettingsPage, StrategyDialog, StrategyPage, ThemedDialog,
@@ -152,6 +155,18 @@ class ScanWorker(QThread):
                 on_progress=on_progress,
                 on_retry=on_retry,
             )
+        except Exception as e:
+            # v1.6.65：线程内未预期异常写入 crash.log，并把仍在「检查中」的条目标错，
+            # 不让界面停在半途状态（finished_all 仍由 finally 发出让主窗口收尾）
+            _write_crash_text("扫描线程异常：%s\n%s" % (e, traceback.format_exc()))
+            for it in self.items:
+                try:
+                    if getattr(it, "scanning", False):
+                        it.scanning = False
+                        it.status = "error"
+                        it.detail = "扫描异常：%s" % e
+                except Exception:
+                    pass
         finally:
             self.finished_all.emit(self.items)
 
@@ -182,6 +197,7 @@ class UpdateWorker(QThread):
                 last_emit[0] = now
                 self.item_progress.emit(item, progress)
 
+        done_ids = set()
         try:
             for it in self.items:
                 if self.engine.cancel.is_set():
@@ -189,7 +205,21 @@ class UpdateWorker(QThread):
                     break
                 self.item_started.emit(it)
                 res = self.engine.update_item(it, on_progress=on_prog)
+                done_ids.add(getattr(res, "key", id(res)))
                 self.item_done.emit(res)
+        except Exception as e:
+            # v1.6.65：更新线程异常写入 crash.log，未处理完的条目标错并通知界面
+            _write_crash_text("更新线程异常：%s\n%s" % (e, traceback.format_exc()))
+            for it in self.items:
+                try:
+                    if getattr(it, "key", id(it)) in done_ids:
+                        continue
+                    it.state = "failed"
+                    it.status = "error"
+                    it.detail = "更新异常：%s" % e
+                    self.item_done.emit(it)
+                except Exception:
+                    pass
         finally:
             self.finished_all.emit(self.items)
 
@@ -2298,10 +2328,79 @@ def resource_path(name: str) -> str:
     return os.path.join(base, name)
 
 
+ELEVATE_RETRY_ARG = "--elevated-retry"   # v1.6.65：提权重启后带回的防循环标记（不对外公开）
+
+
+def _show_error_box(text: str, title: str = "") -> None:
+    """无主窗口时的系统错误弹框（测试可替换为 no-op）。"""
+    try:
+        ctypes.windll.user32.MessageBoxW(0, str(text), title or core.APP_NAME, 0x10)
+    except Exception:
+        pass
+
+
+def _ensure_admin():
+    """v1.6.65：程序必须管理员运行——未提权时自动请求以管理员身份重启自己。
+
+    打包版由 exe 清单（spec 的 uac_admin=True）强制 UAC 提权，这里直接返回 None；
+    源码方式用 ShellExecuteW("runas") 拉起管理员实例并让当前进程退出（返回 0）；
+    用户拒绝 UAC 或提权失败返回 5。返回 None 表示已是管理员、继续启动。"""
+    if os.name != "nt":
+        return None
+    argv = list(sys.argv[1:])
+    if ELEVATE_RETRY_ARG in argv:
+        sys.argv = [sys.argv[0]] + [a for a in argv if a != ELEVATE_RETRY_ARG]
+    try:
+        if diag.is_admin():
+            return None
+    except Exception:
+        return None                      # 探针异常不阻塞（打包版清单已兜底）
+    if ELEVATE_RETRY_ARG in argv:
+        msg = ("本程序必须以管理员身份运行，但当前仍未取得管理员权限（UAC 被拒绝，"
+               "或当前账户不是管理员）。请右键程序选择「以管理员身份运行」。")
+        print(msg, file=sys.stderr)
+        _show_error_box(msg)
+        return 5
+    try:
+        ok, err = diag.relaunch_as_admin(argv + [ELEVATE_RETRY_ARG])
+    except Exception as e:
+        ok, err = False, str(e)
+    if ok:
+        return 0
+    msg = ("本程序必须以管理员身份运行，自动请求管理员权限失败：%s。"
+           "请右键程序选择「以管理员身份运行」。" % (err or "未知原因"))
+    print(msg, file=sys.stderr)
+    _show_error_box(msg)
+    return 5
+
+
+def _write_crash_text(text: str) -> None:
+    """把已格式化的异常文本追加进 config/crash.log（512KB 轮转 + 600 行封顶）。"""
+    try:
+        log_path = os.path.join(core.config_dir(), "crash.log")
+        core.rotate_crash_log(log_path)
+        os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n{text}")
+        with open(log_path, encoding="utf-8") as f:
+            lines = f.readlines()
+        if len(lines) > 600:
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.writelines(lines[-600:])
+    except Exception:
+        pass
+
+
 def main() -> int:
+    # v1.6.65：必须管理员运行——未提权自动以管理员身份重启，当前进程退出
+    admin_rc = _ensure_admin()
+    if admin_rc is not None:
+        return admin_rc
     args = [a.lower() for a in sys.argv[1:]]
     if "--help" in args or "-h" in args:
         print("用法: AutomateUpdater.exe [选项]\n"
+              "说明: 本程序必须以管理员身份运行（启动时自动请求 UAC 提权，\n"
+              "      源码方式 python app.py 会自动以管理员身份重启自己）。\n"
               "  --check       启动后立即检查一次版本（不受「当天已检查」限制）\n"
               "  --update      检查完自动更新全部待更新程序（已包含 --check）\n"
               "  --notify      完成后按设置的方式播报结果；单独使用则播报当前状态\n"
@@ -2485,41 +2584,64 @@ def _excepthook(exc_type, exc, tb):
         sys.__excepthook__(exc_type, exc, tb)
         return
     try:
-        log_path = os.path.join(core.config_dir(), "crash.log")
-        # v1.6.63：写前按体积轮转（512KB → .1–.3），与下方 600 行截断互补
-        core.rotate_crash_log(log_path)
-        with open(log_path, "a", encoding="utf-8") as f:
-            if _EXC_LOG["repeat"]:
-                f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n"
-                        f"[上一条同类异常在 60 秒内又出现 {_EXC_LOG['repeat']} 次，已合并]\n")
-            f.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n{text}")
-        # 兜底截断：60 秒合并只挡「同位置」刷屏，不同位置的异常轮流出现时
-        # 每条仍完整落盘，长跑会无限累积（旧版本曾刷到 0.5MB）。600 行封顶，
-        # 与 config.save.log 的截断保护一致。
-        # 注意不能用字节数估算行数（短异常行 600 行只有几 KB，估算会漏截），
-        # 异常是低频事件（60 秒合并后每分钟最多一条），全量读开销可忽略。
-        with open(log_path, encoding="utf-8") as f:
-            lines = f.readlines()
-        if len(lines) > 600:
-            with open(log_path, "w", encoding="utf-8") as f:
-                f.writelines(lines[-600:])
+        if _EXC_LOG["repeat"]:
+            text = ("[上一条同类异常在 60 秒内又出现 %d 次，已合并]\n" % _EXC_LOG["repeat"]) + text
     except Exception:
         pass
+    _write_crash_text(text)
     _EXC_LOG.update(sig=sig, at=now, repeat=0)
     sys.__excepthook__(exc_type, exc, tb)
 
 
-if __name__ == "__main__":
+def _thread_excepthook(args) -> None:
+    """v1.6.65：后台线程未捕获异常不再静默丢失，写入 crash.log。"""
+    if getattr(args, "exc_type", None) is SystemExit:
+        return
+    try:
+        name = getattr(getattr(args, "thread", None), "name", "") or "?"
+        _write_crash_text("后台线程 %s 未捕获异常：\n%s" % (
+            name, "".join(traceback.format_exception(
+                args.exc_type, args.exc_value, args.exc_traceback))))
+    except Exception:
+        pass
+    try:
+        sys.__excepthook__(args.exc_type, args.exc_value, args.exc_traceback)
+    except Exception:
+        pass
+
+
+def _unraisable_hook(unraisable) -> None:
+    """v1.6.65：__del__ / 弱引用回调等无法抛出的异常（unraisable）也留痕。"""
+    try:
+        _write_crash_text("无法抛出的异常（unraisable，对象 %r）：\n%s" % (
+            getattr(unraisable, "object", None),
+            "".join(traceback.format_exception(
+                unraisable.exc_type, unraisable.exc_value, unraisable.exc_traceback))))
+    except Exception:
+        pass
+
+
+def install_crash_hooks() -> None:
+    """安装全局异常钩子：主线程 / 后台线程 / unraisable 异常全部进 crash.log。"""
     sys.excepthook = _excepthook
     try:
-        sys.exit(main())
+        threading.excepthook = _thread_excepthook
     except Exception:
-        import traceback
+        pass
+    try:
+        sys.unraisablehook = _unraisable_hook
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    install_crash_hooks()
+    try:
+        sys.exit(main())
+    except Exception as e:
+        _write_crash_text(traceback.format_exc())
         try:
-            log_path = os.path.join(core.config_dir(), "crash.log")
-            core.rotate_crash_log(log_path)
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write(traceback.format_exc())
+            _show_error_box("自动化更新器启动或运行失败：%s\n\n详细信息见 config/crash.log" % e)
         except Exception:
             pass
-        raise
+        sys.exit(1)

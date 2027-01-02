@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 
 APP_NAME = "自动化更新器"          # 显示名称（窗口标题 / 托盘 / 关于）
 APP_ID = "AutomateUpdater"        # 内部标识：配置回退目录、单实例名、AppUserModelID
-APP_VERSION = "1.6.64"
+APP_VERSION = "1.6.65"
 
 # 子进程（git / tar / tasklist / powershell）都是控制台程序，必须禁止弹窗
 CREATE_NO_WINDOW = 0x08000000
@@ -4546,7 +4546,7 @@ def verify_checksum_file(url: str, archive: str, proxy: str | None = None) -> tu
     except Exception:
         return True, "校验文件获取失败，已跳过核实"
     want = os.path.basename(archive).lower()
-    algo, expect, hit = "", "", ""
+    algo, expect = "", ""
     bare = []                       # 裸哈希行（无文件名）：整份校验文件只有一条时视为匹配
     for ln in text.splitlines():
         s = ln.strip()
@@ -4565,11 +4565,11 @@ def verify_checksum_file(url: str, archive: str, proxy: str | None = None) -> tu
         algo_len = len(h)
         cur = {32: "md5", 40: "sha1", 64: "sha256", 128: "sha512"}.get(algo_len, "")
         if base == want or fname.lower() == want:
-            algo, expect, hit = cur, h, base
+            algo, expect = cur, h
             break
     if not algo and len(bare) == 1:
         algo = {32: "md5", 40: "sha1", 64: "sha256", 128: "sha512"}.get(len(bare[0]), "")
-        expect, hit = bare[0], want
+        expect = bare[0]
     if not algo:
         return True, "校验文件里没有该文件的哈希，已跳过核实"
     try:
