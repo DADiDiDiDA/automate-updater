@@ -591,6 +591,11 @@ class MainWindow(QWidget):
         self._sync_system_theme()
         self._apply_theme()
         QGuiApplication.styleHints().colorSchemeChanged.connect(self._on_system_scheme)
+        # 启动防闪烁（v1.6.67）：在窗口可见之前就预建原生窗口（winId）、
+        # 应用圆角 / DWM 亚克力属性并渲染背景快照——show() 的第一帧直接是
+        # 终态，不再出现「纯色底 → 切属性 → 再画背景」的多重闪变
+        self._update_background()
+        self._bg_ready = True
 
         self.toast = Toast(self)
         start_page = os.environ.get("AM_PAGE", "").strip()
@@ -1065,7 +1070,10 @@ class MainWindow(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
-        QTimer.singleShot(30, self._update_background)
+        # 启动防闪烁：__init__ 里已经预建 winId、DWM 属性与背景快照
+        # （_bg_ready=True），首帧就是终态，不再推迟 30ms 二次修改窗口属性。
+        if not getattr(self, "_bg_ready", False):
+            QTimer.singleShot(30, self._update_background)
 
     def paintEvent(self, e):
         p = THEME.p

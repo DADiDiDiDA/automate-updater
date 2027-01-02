@@ -8,10 +8,12 @@
 | --- | --- |
 | 平台 | Windows 10 / 11 |
 | 技术栈 | Python 3 · PySide6 · pillow · PyInstaller（onedir 目录分发，便携） |
-| 当前版本 | **v1.6.66** |
+| 当前版本 | **v1.6.67** |
 | 仓库 | [DADiDiDiDA/automate-updater](https://github.com/DADiDiDiDA/automate-updater) |
 | 外部依赖 | `git`（仓库类程序）、`7-Zip` 或 `py7zr`（`.7z` 包） |
 
+> **v1.6.67 变更**：启动防闪烁——主窗口在 `show()` 之前就预建原生窗口（winId）、应用圆角 / DWM 亚克力属性并渲染背景快照，首帧直接是终态画面，不再出现「纯色底 → 切属性 → 再画背景」的多重闪变（与 DailyChecker v1.10.58 同款修复）。
+>
 > **v1.6.66 变更**：托盘菜单新增「打开日志目录」；启动后自动检测 `config/crash.log` 近 24 小时内是否新增异常记录，有才弹托盘气泡提示（更新器常驻后台，崩溃只写日志等于没人发现）。
 >
 > **v1.6.65 变更**：程序改为必须管理员运行 + 错误处理完善——exe 清单加 `uac_admin`（启动即弹 UAC，拒绝无法运行），源码方式未提权时自动用 `ShellExecuteW("runas")` 以管理员身份重启自己（`--elevated-retry` 防循环，拒绝 UAC 退出码 5 并弹窗）；开机自启改为「登录时以最高权限运行」的计划任务 `AutomateUpdater`（交互令牌 + HighestAvailable，登录静默以管理员拉起不弹 UAC），`repair()` 自动把旧 HKCU Run 自启迁移成计划任务并删旧值，建任务失败才回退旧 Run 键；错误处理新增：后台线程未捕获异常（`threading.excepthook`）、unraisable 异常与顶层启动异常统一写入 `config/crash.log`（1MB 轮转 + 600 行封顶），顶层启动失败弹窗提示；扫描线程 / 更新线程未预期异常写完整堆栈到 `crash.log`，把未完成条目标记为错误并照常发出结束信号（界面不会停在半途）。
