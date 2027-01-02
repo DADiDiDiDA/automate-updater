@@ -1200,12 +1200,32 @@ class MainWindow(QWidget):
         self.tray.check_now.connect(self._tray_check_now)
         self.tray.silent_update.connect(self.silent_update_all)
         self.tray.cancel_task.connect(self.cancel_tasks)
+        self.tray.open_log_dir.connect(self._open_log_dir_from_tray)
         self.tray.autostart_toggled.connect(self._set_autostart)
         self.tray.quit_requested.connect(self.quit_app)
         self.tray.refresh_style()
         self.tray.set_autostart(autostart.is_enabled())
         self.tray.set_tooltip(self.engine.records.get("last_scan", ""), 0)
         self.tray.show()
+        # v1.6.66：启动后延迟检测最近异常记录——更新器常驻后台，崩溃无人看见
+        QTimer.singleShot(1500, self._startup_crash_hint)
+
+    def _open_log_dir_from_tray(self) -> None:
+        """托盘「打开日志目录」（v1.6.66）：打不开时给一个气泡提示。"""
+        if not diag.open_log_dir():
+            try:
+                self.tray.notify("自动化更新器", "打不开日志目录：%s" % diag.log_dir())
+            except Exception:
+                pass
+
+    def _startup_crash_hint(self) -> None:
+        """启动后检测 crash.log 近期是否新增异常（v1.6.66），有才弹气泡。"""
+        try:
+            hint = diag.crash_recent()
+            if hint and getattr(self, "tray", None) is not None:
+                self.tray.notify("自动化更新器 · 检测到异常记录", hint)
+        except Exception:
+            pass
 
     def _init_scheduler(self) -> None:
         self.sched_timer = QTimer(self)
